@@ -14,6 +14,7 @@ import { Database } from '../src/database.js';
 import { createDownloads, findLinks } from '../src/downloads.js';
 import { instagramLooter } from '../src/instagram.js';
 import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
+import { createProviders } from '../src/providers.js';
 import { createTelegram } from '../src/telegram.js';
 
 const log = { debug() {}, info() {}, warn() {}, error() {}, tail: () => 'provider <response>' };
@@ -37,6 +38,29 @@ async function fixture(t) {
   await mkdir(config.tempDir);
   return { dir, config };
 }
+
+test('yt-dlp receives the configured proxy and retries an incomplete TikTok response once', async (t) => {
+  const { config } = await fixture(t);
+  const destination = join(config.tempDir, 'video.mp4');
+  const proxy = 'socks5://proxy.example:1080';
+  let attempts = 0;
+  const [, provider] = createProviders({ ...config, ytDlpPath: 'yt-dlp', ytDlpProxy: proxy },
+    async (executable, args) => {
+      assert.equal(executable, 'yt-dlp');
+      assert.equal(args[args.indexOf('--proxy') + 1], proxy);
+      assert.equal(args.at(-1), post);
+      if (++attempts === 1) {
+        await writeFile(destination, 'incomplete');
+        throw Object.assign(new Error('download failed'), { stderr: 'ERROR: Unable to download webpage: 8 bytes missing' });
+      }
+      assert.deepEqual(await readdir(config.tempDir), []);
+      return { stdout: JSON.stringify({ id: '123', url: media, filepath: destination }) };
+    }).at(-1);
+  const [candidate] = provider(post);
+  const video = await candidate.download(destination, new AbortController().signal);
+  assert.equal(video.url, media);
+  assert.equal(attempts, 2);
+});
 
 test('node index.js starts from the repository root and reaches configuration validation', async (t) => {
   const { dir } = await fixture(t);

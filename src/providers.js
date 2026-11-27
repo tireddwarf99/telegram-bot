@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { telegramUploadLimit } from './config.js';
 import { browserHeaders, getResponse, httpsUrl, readText, tiktokHosts } from './http.js';
 import { instagramLooter } from './instagram.js';
-import { DownloadError, remoteError } from './media-errors.js';
+import { DownloadError, isTransient, remoteError } from './media-errors.js';
 
 const runFile = promisify(execFile);
 const snapTik = 'https://snaptik.app';
@@ -162,7 +162,7 @@ async function dlpanda(url, signal) {
   }];
 }
 
-async function ytDlp(executable, extractors, url, destination, signal) {
+async function ytDlp(config, extractors, url, destination, signal, execute) {
   const progressive = `b[ext=mp4][filesize<=?${telegramUploadLimit}][filesize_approx<=?${telegramUploadLimit}]`;
   const youtube = extractors === 'youtube';
   const splitVideo = 'bv[ext=mp4][width<=1280][height<=1280]';
@@ -170,10 +170,11 @@ async function ytDlp(executable, extractors, url, destination, signal) {
     ? `${progressive}/(${splitVideo}[vcodec^=avc1]+ba[ext=m4a])/(${splitVideo}+ba[ext=m4a])/b[ext=mp4]`
     : `${progressive}/b[ext=mp4]`;
   const extra = youtube ? ['--js-runtimes', 'node', '--merge-output-format', 'mp4'] : [];
+  if (config.ytDlpProxy) extra.push('--proxy', config.ytDlpProxy);
   const fields = 'id,title,uploader,creator,duration,thumbnail,height,url,filesize,filesize_approx';
   let stdout;
   try {
-    ({ stdout } = await runFile(executable, [
+    ({ stdout } = await execute(config.ytDlpPath, [
       '--ignore-config', '--use-extractors', extractors, '--no-playlist', '--no-warnings',
       '--no-progress', '--no-simulate', '--no-part', '--no-continue', '--format', format, ...extra,
       '--max-filesize', String(telegramUploadLimit), '--output', destination.replaceAll('%', '%%'),
@@ -186,7 +187,8 @@ async function ytDlp(executable, extractors, url, destination, signal) {
       ? error.stderr.split(/\r?\n/).findLast((line) => line.startsWith('ERROR:'))
       : null;
     if (detail) {
-      const description = detail.slice('ERROR:'.length).trim().replace(/https?:\/\/\S+/gi, '[URL]').slice(0, 300);
+      const description = detail.slice('ERROR:'.length).trim()
+        .replace(/(?:https?|socks[45]a?h?):\/\/\S+/gi, '[URL]').slice(0, 300);
       if (youtube && /requested format is not available|no suitable formats|no video formats found|ffmpeg is not installed/i.test(description)) {
         throw new DownloadError(`yt-dlp: ${description}`, 'unsupported');
       }
@@ -207,30 +209,42 @@ async function ytDlp(executable, extractors, url, destination, signal) {
   };
 }
 
-function nativeProvider(config, extractors) {
+function nativeProvider(config, extractors, execute = runFile) {
   return ['yt-dlp', (url) => [{
     async download(destination, signal) {
       const until = AbortSignal.any([signal, AbortSignal.timeout(120_000 + config.providerTimeout)]);
-      if (extractors !== 'youtube') return ytDlp(config.ytDlpPath, extractors, url, destination, until);
+      const attempt = async () => {
+        if (extractors !== 'youtube') return ytDlp(config, extractors, url, destination, until, execute);
 
-      // FFmpeg and yt-dlp may leave separate audio and video files on a failed merge.
-      const directory = await mkdtemp(join(dirname(destination), 'shorts-'));
-      const output = join(directory, 'video.mp4');
+        // FFmpeg and yt-dlp may leave separate audio and video files on a failed merge.
+        const directory = await mkdtemp(join(dirname(destination), 'shorts-'));
+        const output = join(directory, 'video.mp4');
+        try {
+          const video = await ytDlp(config, extractors, url, output, until, execute);
+          if (!video.oversized) await rename(output, destination);
+          return video;
+        } finally {
+          await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+        }
+      };
       try {
-        const video = await ytDlp(config.ytDlpPath, extractors, url, output, until);
-        if (!video.oversized) await rename(output, destination);
-        return video;
-      } finally {
-        await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+        return await attempt();
+      } catch (error) {
+        if (!config.ytDlpProxy || until.aborted ||
+            (!isTransient(error) && !/\b(?:connection reset|connection aborted|remote end closed|\d+ bytes? missing)\b/i.test(error.message))) {
+          throw error;
+        }
+        await rm(destination, { force: true });
+        return attempt();
       }
     },
   }]];
 }
 
-export function createProviders(config) {
+export function createProviders(config, execute) {
   return [
     ['tikwm', tikwm], ['tiklydown', tiklydown], ['musicaldown', musicaldown], ['snaptik', snaptik],
-    ['ssstik', ssstik], ['dlpanda', dlpanda], nativeProvider(config, 'TikTok,vm.tiktok'),
+    ['ssstik', ssstik], ['dlpanda', dlpanda], nativeProvider(config, 'TikTok,vm.tiktok', execute),
   ];
 }
 

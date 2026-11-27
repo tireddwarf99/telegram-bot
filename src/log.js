@@ -6,7 +6,7 @@ const levels = ['DEBUG', 'INFO', 'WARNING', 'ERROR'];
 export function createLogger(config) {
   const { logPath } = config;
   mkdirSync(dirname(logPath), { recursive: true });
-  const redact = (value) => [config.token, config.webhookSecret, config.rapidApiKey].filter(Boolean)
+  const redact = (value) => [config.token, config.webhookSecret, config.rapidApiKey, config.ytDlpProxy].filter(Boolean)
     .reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(value));
   const write = (level, value) => {
     if (levels.indexOf(level) < levels.indexOf(config.logLevel)) return;

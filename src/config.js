@@ -76,6 +76,7 @@ export function loadConfig(env = process.env) {
     cacheTtl: integer(env, 'CACHE_TTL_SECONDS', 86400, 0, 31_536_000),
     maxDownloads: integer(env, 'MAX_CONCURRENT_DOWNLOADS', hostedUrl ? 1 : 0, 0, 1000),
     ytDlpPath,
+    ytDlpProxy: env.YTDLP_PROXY?.trim(),
     rapidApiKey: env.RAPID_API_KEY?.trim(),
   };
 }
