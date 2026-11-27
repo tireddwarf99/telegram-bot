@@ -14,7 +14,7 @@ import { Database } from '../src/database.js';
 import { createDownloads, findLinks } from '../src/downloads.js';
 import { instagramLooter } from '../src/instagram.js';
 import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
-import { createProviders } from '../src/providers.js';
+import { createProviders, createYouTubeProviders } from '../src/providers.js';
 import { createTelegram } from '../src/telegram.js';
 
 const log = { debug() {}, info() {}, warn() {}, error() {}, tail: () => 'provider <response>' };
@@ -60,6 +60,30 @@ test('yt-dlp receives the configured proxy and retries an incomplete TikTok resp
   const video = await candidate.download(destination, new AbortController().signal);
   assert.equal(video.url, media);
   assert.equal(attempts, 2);
+});
+
+test('the Shorts link retries once when the proxy closes the connection', async (t) => {
+  const { config } = await fixture(t);
+  const url = 'https://www.youtube.com/shorts/vIptcQcj3BA';
+  const proxy = 'socks4://proxy.example:1080';
+  const attempts = [];
+  const [[, provider]] = createYouTubeProviders({ ...config, ytDlpPath: 'yt-dlp', ytDlpProxy: proxy },
+    async (executable, args) => {
+      assert.equal(args.at(-1), url);
+      assert.equal(args[args.indexOf('--proxy') + 1], proxy);
+      assert.equal(args[args.indexOf('--remux-video') + 1], 'mp4');
+      assert.match(args[args.indexOf('--output') + 1], /video\.%\(ext\)s$/);
+      attempts.push(args[args.indexOf('--output') + 1]);
+      throw Object.assign(new Error('download failed'), {
+        stderr: 'ERROR: Unable to download API page: [WinError 10054] An existing connection was forcibly closed by the remote host',
+      });
+    });
+  const [candidate] = provider(findLinks({ text: url })[0]);
+  await assert.rejects(candidate.download(join(config.tempDir, 'video.mp4'), new AbortController().signal),
+    { reason: 'temporary' });
+  assert.equal(attempts.length, 2);
+  assert.notEqual(attempts[0], attempts[1]);
+  assert.deepEqual(await readdir(config.tempDir), []);
 });
 
 test('node index.js starts from the repository root and reaches configuration validation', async (t) => {
