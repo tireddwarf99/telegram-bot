@@ -1,0 +1,386 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
+import { test } from 'node:test';
+import { poll, startWebhook } from '../src/app.js';
+import { createBot } from '../src/bot.js';
+import { Database } from '../src/database.js';
+import { createDownloads, findLinks } from '../src/downloads.js';
+import { instagramLooter } from '../src/instagram.js';
+import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
+import { createTelegram } from '../src/telegram.js';
+
+const log = { debug() {}, info() {}, warn() {}, error() {}, tail: () => 'provider <response>' };
+const post = 'https://www.tiktok.com/@example/video/123';
+const reel = 'https://www.instagram.com/reel/Test_456/';
+const short = 'https://www.youtube.com/shorts/xAbCdEf_123';
+const missingShort = 'https://www.youtube.com/shorts/ErrOrShort_';
+const media = 'https://video.example.com/video.mp4';
+
+function deferred() {
+  return Promise.withResolvers();
+}
+
+async function fixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'tiktok-bot-test-'));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const config = {
+    tempDir: join(dir, 'temp'), maxDownloads: 1, cacheTtl: 3600, providerTimeout: 2000,
+    adminIds: new Set([77]), maxUploadBytes: 50_000_000,
+  };
+  await mkdir(config.tempDir);
+  return { dir, config };
+}
+
+test('a batch falls back across providers and shares a file until every delivery is done', async (t) => {
+  const { config } = await fixture(t);
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const calls = [];
+  const firstStarted = deferred();
+  const finishFirst = deferred();
+  const finishSecond = deferred();
+  const secondStarted = deferred();
+  const downloads = createDownloads({
+    config, db, log, signal: new AbortController().signal,
+    providers: [
+      ['first', async () => [{ url: 'https://video.example.com/expired' }]],
+      ['second', async () => [{ url: media, hd: true }]],
+    ],
+    stream: async (video, path) => {
+      calls.push(video.url);
+      if (video.url !== media) throw new Error('expired');
+      await writeFile(path, 'example video');
+      return 13;
+    },
+  });
+
+  const first = downloads.withVideo(post + '?sender=first', async (video) => {
+    assert.equal(video.provider, 'second');
+    firstStarted.resolve(video.path);
+    await finishFirst.promise;
+  });
+  const second = downloads.withVideo(post, async (video) => {
+    secondStarted.resolve(video.path);
+    await finishSecond.promise;
+    assert.equal(await readFile(video.path, 'utf8'), 'example video');
+  });
+  const [firstPath, secondPath] = await Promise.all([firstStarted.promise, secondStarted.promise]);
+  assert.equal(firstPath, secondPath);
+  finishFirst.resolve();
+  await first;
+  finishSecond.resolve();
+  await second;
+  assert.deepEqual(calls, ['https://video.example.com/expired', media]);
+  assert.deepEqual(await readdir(config.tempDir), []);
+
+  db.saveFile('123', 'recent-file-id', 'video');
+  await downloads.withVideo(post, async (video) => assert.equal(video.fileId, 'recent-file-id'));
+  assert.equal(calls.length, 2);
+});
+
+test('the SQLite migration retains cached videos from the Python schema', async (t) => {
+  const { dir } = await fixture(t);
+  const path = join(dir, 'legacy.db');
+  const old = new DatabaseSync(path);
+  old.exec(`
+    CREATE TABLE cache (
+      video_id TEXT PRIMARY KEY, source_url TEXT, video_url TEXT,
+      title TEXT, author TEXT, duration INTEGER, music_url TEXT, thumbnail TEXT, provider TEXT,
+      file_id TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT INTO cache (video_id, source_url, video_url, file_id) VALUES ('123', 'tiktok', 'video', 'legacy');
+  `);
+  old.close();
+  const db = new Database(path);
+  try {
+    const cached = db.getCache('123', 3600);
+    assert.equal(cached.fileId, 'legacy');
+    assert.equal(cached.fileKind, 'video');
+    assert.equal(cached.hd, false);
+  } finally {
+    db.close();
+  }
+});
+
+test('an oversized candidate is cleaned up and only returned when no uploadable version exists', async (t) => {
+  const { config } = await fixture(t);
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const oversized = {
+    url: 'https://video.example.com/oversized.mp4',
+    download: async (path) => {
+      await writeFile(path, 'partial file');
+      return { url: 'https://video.example.com/oversized.mp4', oversized: true, hd: true };
+    },
+  };
+  const providers = [['large', async () => [oversized]]];
+  const setup = {
+    config, db, log, signal: new AbortController().signal, providers,
+    stream: async (video, path) => {
+      await writeFile(path, 'standard');
+      return 8;
+    },
+  };
+  await createDownloads(setup).withVideo(post, async (video) => {
+    assert.equal(video.oversized, true);
+    assert.deepEqual(await readdir(config.tempDir), []);
+  });
+  providers.push(['small', async () => [{ url: media }]]);
+  await createDownloads(setup).withVideo(post, async (video) => {
+    assert.equal(video.provider, 'small');
+    assert.equal(await readFile(video.path, 'utf8'), 'standard');
+  });
+  assert.deepEqual(await readdir(config.tempDir), []);
+});
+
+test('group videos are standalone with the sender caption and only replace successful link messages', async (t) => {
+  const { config } = await fixture(t);
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const signal = new AbortController().signal;
+  let restartCount = 0;
+  const calls = [];
+  const telegram = createTelegram('fake-token', signal, { fetcher: async (url, options) => {
+    const request = new Request(url, options);
+    const method = new URL(url).pathname.split('/').at(-1);
+    const multipart = request.headers.get('content-type').startsWith('multipart/');
+    const params = multipart ? Object.fromEntries(await request.formData()) : await request.json();
+    if (multipart) {
+      assert.equal(await (params.video ?? params.document).text(), 'mock video');
+    }
+    calls.push({ method, params });
+    if (params.video === 'expired') {
+      return Response.json({ ok: false, error_code: 400, description: 'Bad Request: wrong file identifier' }, { status: 400 });
+    }
+    const message = { chat: { id: Number(params.chat_id) || 1 }, message_id: 300 + calls.length };
+    if (method === 'sendVideo') message.video = { file_id: 'fresh-file-id' };
+    if (method === 'sendDocument') message.document = { file_id: 'fresh-document-id' };
+    return Response.json({ ok: true, result: message });
+  } });
+  const downloads = createDownloads({
+    config, db, log, signal,
+    providers: [['test', async (url) => {
+      if (url.endsWith('/777')) throw new DownloadError('Unavailable video', 'empty');
+      return [{ url: media, title: '<dogs> & cats', hd: true }];
+    }]],
+    instagramProviders: [['instagram-looter2', async (canonical) => {
+      assert.equal(canonical, reel);
+      return [{ url: media }];
+    }]],
+    youtubeProviders: [['yt-dlp', async (canonical) => {
+      if (canonical === missingShort) throw new DownloadError('Requested format is not available', 'unsupported');
+      assert.equal(canonical, short);
+      return [{ download: async (path) => {
+        await writeFile(path, 'mock video');
+        return { url: canonical };
+      } }];
+    }]],
+    stream: async (video, path) => {
+      await writeFile(path, 'mock video');
+      return 10;
+    },
+  });
+  const bot = createBot({
+    telegram, botUser: { id: 99, username: 'TestDownloaderBot' }, db, downloads, config, log, signal,
+    restart: () => restartCount++,
+  });
+  const secret = 'some-test-webhook-secret';
+  const pending = [];
+  let ready = false;
+  const webhook = await startWebhook({
+    port: 0, secret, ready: () => ready, accept: (update) => pending.push(bot.handle(update)), log,
+  });
+  t.after(() => new Promise((resolve) => webhook.close(resolve)));
+  const requestWebhook = (method, url, body, token) => new Promise((resolve) => {
+    const request = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), {
+      method, url, headers: { 'x-telegram-bot-api-secret-token': token },
+    });
+    webhook.emit('request', request, { writeHead: (status) => ({ end: () => resolve(status) }) });
+  });
+  assert.equal(await requestWebhook('GET', '/health'), 503);
+  ready = true;
+  assert.equal(await requestWebhook('GET', '/health'), 200);
+  const submit = (body, token) => requestWebhook('POST', '/webhook', body, token);
+  const sender = 'Ира 😀 <& Петрова';
+  const codeEntities = [{ type: 'code', offset: 0, length: sender.length }];
+  const message = (text, id = 88, messageId = 101) => ({
+    text, message_id: messageId, chat: { id: -100111 },
+    from: { id, first_name: 'Ира 😀 <&', last_name: 'Петрова', username: 'account' },
+    is_topic_message: true, message_thread_id: 17,
+  });
+  assert.equal(await submit({ update_id: 1, message: message(post) }, 'incorrect'), 403);
+  await submit({ update_id: 1, message: message(post) }, secret);
+  await pending.shift();
+  await submit({ update_id: 2, message: message(post, 88, 102) }, secret);
+  await pending.shift();
+  db.saveFile('123', 'expired', 'video');
+  await submit({ update_id: 3, message: message(post, 88, 103) }, secret);
+  await pending.shift();
+  const sent = calls.filter(({ method }) => method === 'sendVideo').map(({ params }) => params);
+  assert.equal(calls.filter(({ method }) => method === 'sendMessage' || method === 'editMessageText').length, 0);
+  const actions = calls.filter(({ method }) => method === 'sendChatAction');
+  assert.equal(actions.length, 3);
+  assert.deepEqual(actions[0].params, { chat_id: -100111, message_thread_id: 17, action: 'upload_document' });
+  assert.equal(sent[0].message_thread_id, '17');
+  assert.equal(sent[0].caption, sender);
+  assert.deepEqual(JSON.parse(sent[0].caption_entities), codeEntities);
+  assert.deepEqual(sent[1].caption_entities, codeEntities);
+  assert.ok(sent.every((params) => !('reply_parameters' in params) && !('reply_markup' in params)));
+  assert.equal(sent[1].video, 'fresh-file-id');
+  assert.equal(sent[2].video, 'expired');
+  assert.equal(typeof sent[3].video.text, 'function');
+  for (const [messageId, upload] of [[101, sent[0]], [102, sent[1]], [103, sent[3]]]) {
+    const deleted = calls.filter(({ method, params }) => method === 'deleteMessage' && params.message_id === messageId);
+    assert.equal(deleted.length, 1);
+    assert.ok(calls.indexOf(deleted[0]) > calls.findIndex(({ params }) => params === upload));
+  }
+
+  config.maxUploadBytes = 5;
+  const batchStart = calls.length;
+  await bot.handle({ message: message(`${post} ${reel}?igsh=test ${short}?si=test`, 88, 104) });
+  const batch = calls.slice(batchStart);
+  const documents = batch.filter(({ method }) => method === 'sendDocument').map(({ params }) => params);
+  assert.deepEqual(documents.map(({ document }) => document.name).sort(), ['instagram.mp4', 'youtube.mp4']);
+  for (const document of documents) {
+    assert.equal(document.caption, sender);
+    assert.deepEqual(JSON.parse(document.caption_entities), codeEntities);
+    assert.ok(!('reply_parameters' in document) && !('reply_markup' in document));
+  }
+  assert.equal(batch.filter(({ method }) => method === 'sendChatAction').length, 1);
+  assert.equal(db.getCache('instagram:Test_456', 3600).fileId, 'fresh-document-id');
+  assert.equal(db.getCache('youtube:xAbCdEf_123', 3600).fileId, 'fresh-document-id');
+  const sourceDeletes = batch.filter(({ method, params }) => method === 'deleteMessage' && params.message_id === 104);
+  assert.equal(sourceDeletes.length, 1);
+  assert.ok(batch.indexOf(sourceDeletes[0]) > batch.findLastIndex(({ method }) => method === 'sendDocument'));
+  assert.ok(batch.indexOf(sourceDeletes[0]) > batch.findIndex(({ method }) => method === 'sendVideo'));
+
+  const partialStart = calls.length;
+  await bot.handle({ message: message(`${post} ${post.replace('/123', '/777')}`, 88, 105) });
+  assert.ok(calls.slice(partialStart).some(({ method }) => method === 'sendVideo'));
+  assert.ok(calls.slice(partialStart).some(({ method, params }) =>
+    method === 'sendMessage' && params.text === 'НОУ ВИДЕОС ДЛЯ ТЕБЯ'));
+  assert.ok(!calls.slice(partialStart).some(({ method, params }) => method === 'deleteMessage' && params.message_id === 105));
+
+  const cachedStart = calls.length;
+  const mobileShort = short.replace('www.youtube', 'm.youtube') + '/?si=other';
+  await bot.handle({ message: message(mobileShort, 88, 106) });
+  assert.ok(calls.slice(cachedStart).some(({ method, params }) =>
+    method === 'sendDocument' && params.document === 'fresh-document-id'));
+
+  const shortFailureStart = calls.length;
+  await bot.handle({ message: message(missingShort, 88, 107) });
+  const shortFailure = calls.slice(shortFailureStart);
+  assert.ok(shortFailure.some(({ method, params }) =>
+    method === 'sendMessage' && params.text === 'НЕ НАШЁЛ НОРМАЛЬНЫЙ ФОРМАТ ДЛЯ СКАЧКИ'));
+  assert.ok(!shortFailure.some(({ method }) => method === 'deleteMessage'));
+
+  await bot.handle({ message: message('/ban 88', 77) });
+  const count = calls.length;
+  await bot.handle({ message: message(post) });
+  assert.equal(calls.length, count);
+  await bot.handle({ message: message('/unban 88', 77) });
+  await bot.handle({ message: message('/restart@TestDownloaderBot', 77) });
+  assert.equal(restartCount, 1);
+  assert.equal(db.stats().total_downloads, 8);
+  assert.equal(db.stats().total_failed, 2);
+  assert.deepEqual(await readdir(config.tempDir), []);
+});
+
+test('Instagram Looter2 sends the key only to its API host and classifies the returned media', async () => {
+  const signal = new AbortController().signal;
+  const responseFor = (payload, statusCode = 200) => {
+    return async (url, options) => {
+      assert.equal(url.origin, 'https://instagram-looter2.p.rapidapi.com');
+      assert.equal(url.pathname, '/post-dl');
+      assert.equal(url.searchParams.get('link'), reel);
+      assert.deepEqual([...options.allowedHosts], ['instagram-looter2.p.rapidapi.com']);
+      assert.equal(options.headers['x-rapidapi-key'], 'test-api-key');
+      const response = Object.assign(Readable.from([Buffer.from(JSON.stringify(payload))]), { statusCode });
+      return { response };
+    };
+  };
+  const fetchReel = (data, status) => instagramLooter(reel, 'test-api-key', signal, responseFor({ data }, status));
+  const image = { type: 'image', link: 'https://video.example.com/image.jpg' };
+  assert.deepEqual(await fetchReel({ medias: [image, { type: 'video', link: media }] }),
+    [{ url: media, headers: { referer: 'https://www.instagram.com/' } }]);
+  await assert.rejects(fetchReel({ medias: [] }), (error) => mediaErrorText(error, 'instagram') === mediaMessages.instagramEmpty);
+  await assert.rejects(fetchReel({ medias: [image] }), (error) => mediaErrorText(error, 'instagram') === mediaMessages.instagramUnsupported);
+  await assert.rejects(fetchReel(null, 403), (error) => error.status === 403 &&
+    mediaErrorText(error, 'instagram') === mediaMessages.instagramFailure);
+  assert.equal(mediaErrorText(remoteError(503), 'tiktok'), mediaMessages.tiktokTemporary);
+  assert.equal(mediaErrorText({ code: 413 }, 'youtube'), mediaMessages.tooLarge);
+});
+
+test('the chat action repeats while simultaneous requests in the same topic are pending', { timeout: 8000 }, async (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const release = deferred();
+  const secondAction = deferred();
+  const calls = [];
+  const bot = createBot({
+    telegram: { call: async (method, params, options) => {
+      calls.push({ method, params, options });
+      if (method === 'sendChatAction' && calls.filter((call) => call.method === method).length === 2) {
+        secondAction.resolve();
+      }
+    } },
+    botUser: { id: 99, username: 'TestDownloaderBot' },
+    db, log, signal: new AbortController().signal, config: { adminIds: new Set() },
+    downloads: { withVideo: async (url, deliver) => {
+      await release.promise;
+      return deliver({ fileId: 'cached', fileKind: 'video' });
+    } },
+  });
+  const update = (text, id) => ({ message: {
+    text, message_id: id, chat: { id: 42 }, from: { id }, is_topic_message: true, message_thread_id: 17,
+  } });
+  const work = Promise.all([bot.handle(update(post, 11)), bot.handle(update(reel, 12))]);
+  try {
+    assert.deepEqual(calls.map(({ method }) => method), ['sendChatAction']);
+    // The production heartbeat is unref'ed, so keep the test process alive until it ticks.
+    const keepAlive = setTimeout(() => secondAction.reject(new Error('Missing upload status refresh')), 7000);
+    try {
+      await secondAction.promise;
+    } finally {
+      clearTimeout(keepAlive);
+    }
+    assert.deepEqual(calls.map(({ method }) => method), ['sendChatAction', 'sendChatAction']);
+  } finally {
+    release.resolve();
+    await work;
+  }
+  assert.ok(calls.slice(0, 2).every(({ options }) => options.signal.aborted));
+  assert.deepEqual(calls.filter(({ method }) => method === 'deleteMessage').map(({ params }) => params.message_id), [11, 12]);
+});
+
+test('polling preserves pending updates and acknowledges them by offset', async () => {
+  const controller = new AbortController();
+  const received = [];
+  const telegram = { call: async (method, params) => {
+    if (method === 'deleteWebhook') {
+      assert.equal(params.drop_pending_updates, false);
+    } else if (params.offset === 0) {
+      assert.equal(params.timeout, 25);
+      return [{ update_id: 23 }];
+    } else {
+      assert.equal(params.offset, 24);
+      controller.abort();
+      return [];
+    }
+  } };
+  await poll(telegram, (update) => received.push(update.update_id), controller.signal, log);
+  assert.deepEqual(received, [23]);
+  assert.deepEqual(findLinks({
+    text: [
+      `Here: (${post}). https://vt.tiktok.com/Short/ ${reel}`,
+      'https://instagram.com/p/photo/ https://tiktok.com.bad.example/blocked',
+      'https://www.youtube.com/watch?v=xAbCdEf_123 https://youtube.com/shorts/abc',
+      'https://youtube.com.bad.example/shorts/xAbCdEf_123',
+    ].join(' '),
+    entities: [{ type: 'text_link', url: 'https://m.tiktok.com/v/321.html' }, { type: 'text_link', url: short }],
+  }), [post, 'https://vt.tiktok.com/Short/', reel, 'https://m.tiktok.com/v/321.html', short]);
+});

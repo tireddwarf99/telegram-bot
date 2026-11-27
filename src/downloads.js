@@ -1,0 +1,249 @@
+import { randomUUID } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { telegramUploadLimit } from './config.js';
+import { browserHeaders, getResponse, tiktokHosts } from './http.js';
+import { instagramId, isInstagramReel, resolveInstagram } from './instagram.js';
+import { DownloadError, isTransient, remoteError } from './media-errors.js';
+import {
+  createInstagramProviders, createProviders, createYouTubeProviders, normalizeVideo, resolveTikTok, videoId,
+} from './providers.js';
+
+class TooLarge extends Error {}
+const youtubeHosts = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com']);
+
+function shortId(url) {
+  return youtubeHosts.has(url.hostname) ? url.pathname.match(/^\/shorts\/([A-Za-z0-9_-]{11})\/?$/)?.[1] : undefined;
+}
+
+export function linkPlatform(url) {
+  if (tiktokHosts.has(url.hostname) && url.pathname !== '/') return 'tiktok';
+  if (isInstagramReel(url)) return 'instagram';
+  if (shortId(url)) return 'youtube';
+  return null;
+}
+
+function linkId(url, platform) {
+  if (platform === 'youtube') return `youtube:${shortId(url)}`;
+  return platform === 'instagram' ? instagramId(url.href) : videoId(url.href);
+}
+
+export function findLinks(message) {
+  const text = message.text ?? message.caption ?? '';
+  const entities = message.entities ?? message.caption_entities ?? [];
+  const candidates = [
+    ...text.matchAll(/https?:\/\/[^\s<>"']+/gi),
+  ].map(([url]) => url.replace(/[).,!?;\]}]+$/, ''));
+  candidates.push(...entities.filter(({ type }) => type === 'text_link').map(({ url }) => url));
+  return [...new Set(candidates.map((value) => {
+    const url = URL.parse(value ?? '');
+    if (!url || !['http:', 'https:'].includes(url.protocol) ||
+        url.username || url.password || url.port || !linkPlatform(url)) return null;
+    url.protocol = 'https:';
+    url.hash = '';
+    return url.href;
+  }).filter(Boolean))];
+}
+
+async function streamVideo(video, path, signal) {
+  const { response } = await getResponse(video.url, {
+    headers: { ...browserHeaders, referer: 'https://www.tiktok.com/', ...video.headers },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+  });
+  const type = response.headers['content-type'] ?? '';
+  if (response.statusCode !== 200) {
+    response.destroy();
+    throw remoteError(response.statusCode);
+  }
+  if (/^(?:text\/|image\/|audio\/|application\/(?:json|(?:vnd\.apple\.)?mpegurl))/i.test(type)) {
+    response.destroy();
+    throw new Error('Provider did not return a video file');
+  }
+  if (Number(response.headers['content-length']) > telegramUploadLimit) {
+    response.destroy();
+    throw new TooLarge('Video exceeds the Telegram upload limit');
+  }
+
+  let size = 0;
+  const counter = new Transform({
+    transform(chunk, encoding, callback) {
+      size += chunk.length;
+      if (size > telegramUploadLimit) return callback(new TooLarge('Video exceeds the Telegram upload limit'));
+      callback(null, chunk);
+    },
+  });
+  await pipeline(response, counter, createWriteStream(path, { flags: 'wx' }), { signal });
+  if (size === 0) throw new Error('Downloaded video is empty');
+  return size;
+}
+
+function createLimiter(max) {
+  let active = 0;
+  const waiting = [];
+  return async (action) => {
+    if (!max) return action();
+    if (active === max) await new Promise((resolve) => waiting.push(resolve));
+    else active++;
+    try {
+      return await action();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+export function createDownloads({
+  config, db, log, signal,
+  providers = createProviders(config), instagramProviders = createInstagramProviders(config),
+  youtubeProviders = createYouTubeProviders(config),
+  stream = streamVideo, resolve = resolveTikTok, resolveReel = resolveInstagram,
+}) {
+  const inflight = new Map();
+  const limited = createLimiter(config.maxDownloads);
+
+  async function discard(path, recursive = false) {
+    if (!path) return;
+    try {
+      await rm(path, { force: true, recursive });
+    } catch (error) {
+      log.warn(`Temporary file cleanup failed: ${error.code}`);
+    }
+  }
+
+  async function materialize(candidate, provider, id, cacheKey) {
+    const path = join(config.tempDir, `media-${randomUUID()}.mp4`);
+    let video;
+    try {
+      const metadata = candidate.download ? await candidate.download(path, signal) : candidate;
+      video = normalizeVideo(metadata, provider, id);
+      video.id ??= cacheKey;
+      if (metadata.oversized) throw new TooLarge('Video exceeds the Telegram upload limit');
+      const size = candidate.download ? (await stat(path)).size : await stream(video, path, signal);
+      if (size === 0) throw new Error('Downloaded video is empty');
+      if (size > telegramUploadLimit) throw new TooLarge('Video exceeds the Telegram upload limit');
+      return { ...video, path, size };
+    } catch (error) {
+      await discard(path);
+      if (error instanceof TooLarge) return { ...video, oversized: true };
+      throw error;
+    }
+  }
+
+  async function prepare(source, staleFileId) {
+    signal.throwIfAborted();
+    const url = new URL(source);
+    const platform = linkPlatform(url);
+    const canonical = platform === 'youtube'
+      ? `https://www.youtube.com/shorts/${shortId(url)}`
+      : await (platform === 'instagram' ? resolveReel : resolve)(source, signal);
+    const id = linkId(new URL(canonical), platform);
+    const cacheKey = id ?? `link:${url.hostname}${url.pathname}`;
+    const cached = db.getCache(cacheKey, config.cacheTtl, id ? null : source);
+    if (cached?.fileId && cached.fileId !== staleFileId) return cached;
+
+    let oversized;
+    if (cached && cached.url !== canonical) {
+      try {
+        const video = await materialize(cached, cached.provider, cached.id, cacheKey);
+        if (!video.oversized) return video;
+        oversized = video;
+      } catch (error) {
+        log.debug(`Cached media expired or unavailable: ${error.message}`);
+      }
+    }
+
+    const failures = [];
+    const reasons = new Set();
+    const remember = (error) => {
+      if (error instanceof DownloadError) reasons.add(error.reason);
+      if (isTransient(error)) reasons.add('temporary');
+    };
+    const chain = { instagram: instagramProviders, tiktok: providers, youtube: youtubeProviders }[platform];
+    for (const [name, fetchCandidates] of chain) {
+      signal.throwIfAborted();
+      const providerSignal = AbortSignal.any([signal, AbortSignal.timeout(config.providerTimeout)]);
+      let candidates;
+      try {
+        candidates = await fetchCandidates(canonical, providerSignal);
+      } catch (error) {
+        remember(error);
+        failures.push(`${name}: ${error.message}`);
+        continue;
+      }
+      let reason = 'no usable video link';
+      for (const candidate of candidates) {
+        signal.throwIfAborted();
+        let video;
+        try {
+          video = await materialize(candidate, name, id, cacheKey);
+        } catch (error) {
+          remember(error);
+          reason = error.message;
+          continue;
+        }
+        if (video.oversized) {
+          oversized ??= video;
+          reason = 'video exceeds upload limit';
+          continue;
+        }
+        try {
+          if (video.id && config.cacheTtl) db.saveCache(source, video);
+        } catch (error) {
+          await discard(video.path);
+          throw error;
+        }
+        log.debug(`Selected ${name} for video ${video.id ?? '(unknown ID)'}`);
+        return video;
+      }
+      failures.push(`${name}: ${reason}`);
+    }
+    signal.throwIfAborted();
+    if (oversized) return oversized;
+    const reason = ['unsupported', 'empty', 'temporary'].find((value) => reasons.has(value));
+    throw new DownloadError(failures.join(' | '), reason);
+  }
+
+  return {
+    async withVideo(url, deliver, staleFileId) {
+      const parsed = new URL(url);
+      const key = JSON.stringify([linkId(parsed, linkPlatform(parsed)) ?? url, staleFileId ?? null]);
+      let entry = inflight.get(key);
+      if (!entry) {
+        entry = { users: 0, job: limited(() => prepare(url, staleFileId)) };
+        inflight.set(key, entry);
+      }
+      entry.users++;
+      let video;
+      try {
+        video = await entry.job;
+        return await deliver(video);
+      } finally {
+        if (--entry.users === 0) {
+          inflight.delete(key);
+          await discard(video?.path);
+        }
+      }
+    },
+
+    async sweep() {
+      await mkdir(config.tempDir, { recursive: true });
+      const cutoff = Date.now() - 3_600_000;
+      for (const entry of await readdir(config.tempDir, { withFileTypes: true })) {
+        const media = entry.isFile() && /^(?:(?:media|tiktok)-[0-9a-f-]{36}|[0-9a-f]{32})\.mp4$/i.test(entry.name);
+        const shorts = entry.isDirectory() && /^shorts-[a-z0-9]{6}$/i.test(entry.name);
+        if (!media && !shorts) continue;
+        const path = join(config.tempDir, entry.name);
+        try {
+          if ((await stat(path)).mtimeMs < cutoff) await discard(path, shorts);
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+      }
+    },
+  };
+}

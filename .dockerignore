@@ -1,0 +1,20 @@
+# The Dockerfile only copies the package manifest and application source.
+**
+!Dockerfile
+!package.json
+!src/
+!src/**
+
+**/.env*
+**/.npmrc
+**/*cookies*.txt
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.db*
+**/*.sqlite*
+**/*.log*
+**/*.mp4
+**/*.m4a
+**/*.part

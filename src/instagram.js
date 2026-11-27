@@ -1,0 +1,62 @@
+import { browserHeaders, getResponse, readText } from './http.js';
+import { DownloadError, remoteError } from './media-errors.js';
+
+const instagramHosts = new Set(['instagram.com', 'www.instagram.com', 'm.instagram.com']);
+const looterHost = 'instagram-looter2.p.rapidapi.com';
+const looterHosts = new Set([looterHost]);
+const reelPath = /^\/(share\/)?reels?\/([A-Za-z0-9_-]+)\/?$/i;
+
+export function isInstagramReel(url) {
+  return instagramHosts.has(url.hostname) && reelPath.test(url.pathname);
+}
+
+export function instagramId(url) {
+  const parsed = URL.parse(url);
+  const match = parsed && isInstagramReel(parsed) ? parsed.pathname.match(reelPath) : null;
+  return match && !match[1] ? `instagram:${match[2]}` : null;
+}
+
+function canonicalReel(url) {
+  const id = instagramId(url);
+  return id ? `https://www.instagram.com/reel/${id.slice('instagram:'.length)}/` : null;
+}
+
+export async function resolveInstagram(url, signal) {
+  const direct = canonicalReel(url);
+  if (direct) return direct;
+  try {
+    const { response, url: resolved } = await getResponse(url, {
+      allowedHosts: instagramHosts, headers: browserHeaders,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    });
+    response.destroy();
+    return canonicalReel(resolved.href) ?? url;
+  } catch {
+    return url;
+  }
+}
+
+export async function instagramLooter(url, key, signal, request = getResponse) {
+  const endpoint = new URL(`https://${looterHost}/post-dl`);
+  endpoint.searchParams.set('link', url);
+  const { response } = await request(endpoint, {
+    headers: { 'x-rapidapi-key': key, 'x-rapidapi-host': looterHost },
+    allowedHosts: looterHosts,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+  });
+  if (response.statusCode !== 200) {
+    response.destroy();
+    throw remoteError(response.statusCode);
+  }
+
+  const result = JSON.parse(await readText(response));
+  const data = result?.data;
+  if (!data || typeof data !== 'object') throw new Error('Instagram Looter2 returned an invalid response');
+  const { medias } = data;
+  if (!Array.isArray(medias) || medias.length === 0) {
+    throw new DownloadError('Instagram Looter2 returned no media', 'empty');
+  }
+  const videos = medias.filter((media) => media?.type === 'video');
+  if (!videos.length) throw new DownloadError('Instagram Looter2 returned no video media', 'unsupported');
+  return videos.map(({ link }) => ({ url: link, headers: { referer: 'https://www.instagram.com/' } }));
+}

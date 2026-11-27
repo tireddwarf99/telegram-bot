@@ -1,0 +1,265 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import { telegramUploadLimit } from './config.js';
+import { browserHeaders, getResponse, httpsUrl, readText, tiktokHosts } from './http.js';
+import { instagramLooter } from './instagram.js';
+import { DownloadError, remoteError } from './media-errors.js';
+
+const runFile = promisify(execFile);
+const snapTik = 'https://snaptik.app';
+const musicalDown = 'https://musicaldown.com';
+const sssTik = 'https://ssstik.io';
+
+export function videoId(url) {
+  return URL.parse(url)?.pathname.match(/\/(?:video|v)\/(\d+)(?=\/|\.html$|$)/)?.[1] ?? null;
+}
+
+export async function resolveTikTok(url, signal) {
+  if (!['vm.tiktok.com', 'vt.tiktok.com'].includes(new URL(url).hostname)) return url;
+  try {
+    const { response, url: resolved } = await getResponse(url, {
+      allowedHosts: tiktokHosts, headers: browserHeaders,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    response.destroy();
+    return videoId(resolved.href) ? resolved.href : url;
+  } catch {
+    return url;
+  }
+}
+
+async function getPage(url, signal, { form, referer, cookie } = {}) {
+  const headers = { ...browserHeaders, accept: '*/*' };
+  if (referer) headers.referer = referer;
+  if (cookie) headers.cookie = cookie;
+  let body;
+  if (form) {
+    body = new URLSearchParams(form).toString();
+    headers['content-type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+    headers['content-length'] = Buffer.byteLength(body);
+  }
+  const { response, url: finalUrl } = await getResponse(url, {
+    method: form ? 'POST' : 'GET', headers, body, signal,
+  });
+  if (response.statusCode !== 200) {
+    response.destroy();
+    throw remoteError(response.statusCode);
+  }
+  return {
+    text: await readText(response),
+    url: finalUrl,
+    cookie: response.headers['set-cookie']?.map((line) => line.split(';')[0]).join('; '),
+  };
+}
+
+async function tikwm(url, signal) {
+  const endpoint = new URL('https://www.tikwm.com/api/');
+  endpoint.search = new URLSearchParams({ url, hd: '1' });
+  const page = await getPage(endpoint, signal);
+  const { code, data } = JSON.parse(page.text);
+  if (code !== 0 || !data?.hdplay && !data?.play) {
+    throw new DownloadError('No video in TikWM response', code === 0 ? 'empty' : 'failure');
+  }
+  const base = {
+    id: data.id == null ? null : String(data.id), title: data.title,
+    author: data.author?.nickname || data.author?.unique_id, duration: data.duration,
+    music: data.music, thumbnail: data.cover || data.origin_cover,
+  };
+  return [
+    data.hdplay && { ...base, url: data.hdplay, hd: true },
+    data.play && data.play !== data.hdplay && { ...base, url: data.play, hd: false },
+  ].filter(Boolean).map((video) => ({ ...video, baseUrl: page.url }));
+}
+
+async function tiklydown(url, signal) {
+  const endpoint = new URL('https://api.tiklydown.eu.org/api/download');
+  endpoint.searchParams.set('url', url);
+  const page = await getPage(endpoint, signal);
+  const data = JSON.parse(page.text);
+  return [{
+    id: data.id == null ? null : String(data.id), title: data.title, author: data.author?.nickname,
+    url: data.video?.noWatermark || data.video?.watermark || data.video?.play,
+    duration: data.duration, music: data.music?.playUrl, thumbnail: data.cover || data.thumbnail,
+    baseUrl: page.url,
+  }];
+}
+
+function formToken(html, name) {
+  for (const input of html.matchAll(/<input\b[^>]*>/gi)) {
+    const attributes = Object.fromEntries(Array.from(
+      input[0].matchAll(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g),
+      ([, key, doubleQuoted, singleQuoted]) => [key.toLowerCase(), doubleQuoted ?? singleQuoted],
+    ));
+    if (attributes.name === name) return attributes.value;
+  }
+}
+
+function anchors(html) {
+  return Array.from(html.matchAll(/<a\b([^>]*\bhref=["']([^"']+)["'][^>]*)>([\s\S]*?)<\/a>/gi),
+    ([, attributes, url, body]) => ({ attributes, url, label: body.replace(/<[^>]+>/g, ' ').trim() }));
+}
+
+function titleOf(html, pattern) {
+  return html.match(pattern)?.[1]?.trim();
+}
+
+async function musicaldown(url, signal) {
+  const home = await getPage(`${musicalDown}/en`, signal);
+  const token = formToken(home.text, 'token');
+  const form = { link: url, locale: 'en' };
+  if (token) form.token = token;
+  const page = await getPage(`${musicalDown}/download`, signal, { form, referer: home.url.href, cookie: home.cookie });
+  const links = anchors(page.text);
+  const hd = links.find(({ label }) => /\bHD\b/i.test(label));
+  const sd = links.find(({ label }) => /^Download(?:\s+Video)?(?:\s+\[No\s*Watermark\])?$/i.test(label));
+  const title = titleOf(page.text, /<h3\b[^>]*>([^<]{3,200})<\/h3>/i);
+  return [
+    hd && { url: hd.url, hd: true, title },
+    sd && sd.url !== hd?.url && { url: sd.url, hd: false, title },
+  ].filter(Boolean).map((video) => ({ ...video, baseUrl: page.url }));
+}
+
+async function snaptik(url, signal) {
+  const home = await getPage(`${snapTik}/en`, signal);
+  const token = formToken(home.text, 'token');
+  if (!token) throw new Error('SnapTik form token unavailable');
+  const page = await getPage(`${snapTik}/abc`, signal, {
+    form: { url, lang: 'en', token }, referer: home.url.href, cookie: home.cookie,
+  });
+  return [{
+    url: anchors(page.text).find(({ label }) => /^Download/i.test(label) && !/\b(?:MP3|Audio|App)\b/i.test(label))?.url,
+    title: titleOf(page.text, /<span\b[^>]+class=["'][^"']*video-title[^"']*["'][^>]*>([^<]+)<\/span>/i),
+    baseUrl: page.url,
+  }];
+}
+
+async function ssstik(url, signal) {
+  const home = await getPage(`${sssTik}/en`, signal);
+  const token = formToken(home.text, 'tt');
+  if (!token) throw new Error('SSSTik form token unavailable');
+  const page = await getPage(`${sssTik}/abc?url=dl`, signal, {
+    form: { id: url, locale: 'en', tt: token }, referer: home.url.href, cookie: home.cookie,
+  });
+  const links = anchors(page.text);
+  const hd = links.find(({ attributes }) => /\bid=["']hd_download["']/i.test(attributes));
+  const sd = links.find(({ attributes, label }) => /\bwithout_watermark\b/i.test(attributes) && !/\b(?:Audio|MP3)\b/i.test(label));
+  const title = titleOf(page.text, /<p\b[^>]+class=["']maintext["'][^>]*>([^<]*)<\/p>/i);
+  return [
+    hd && { url: hd.url, hd: true, title },
+    sd && sd.url !== hd?.url && { url: sd.url, hd: false, title },
+  ].filter(Boolean).map((video) => ({ ...video, baseUrl: page.url }));
+}
+
+async function dlpanda(url, signal) {
+  const page = await getPage('https://dlpanda.com/wp-json/aio-dl/video-data/', signal, { form: { url } });
+  const body = page.text.replaceAll('\\/', '/');
+  return [{
+    url: body.match(/"url"\s*:\s*"(https:[^"]+\.mp4[^"]*)"/i)?.[1],
+    title: titleOf(body, /"title"\s*:\s*"([^"]*)"/),
+    baseUrl: page.url,
+  }];
+}
+
+async function ytDlp(executable, extractors, url, destination, signal) {
+  const progressive = `b[ext=mp4][filesize<=?${telegramUploadLimit}][filesize_approx<=?${telegramUploadLimit}]`;
+  const youtube = extractors === 'youtube';
+  const splitVideo = 'bv[ext=mp4][width<=1280][height<=1280]';
+  const format = youtube
+    ? `${progressive}/(${splitVideo}[vcodec^=avc1]+ba[ext=m4a])/(${splitVideo}+ba[ext=m4a])/b[ext=mp4]`
+    : `${progressive}/b[ext=mp4]`;
+  const extra = youtube ? ['--js-runtimes', 'node', '--merge-output-format', 'mp4'] : [];
+  const fields = 'id,title,uploader,creator,duration,thumbnail,height,url,filesize,filesize_approx';
+  let stdout;
+  try {
+    ({ stdout } = await runFile(executable, [
+      '--ignore-config', '--use-extractors', extractors, '--no-playlist', '--no-warnings',
+      '--no-progress', '--no-simulate', '--no-part', '--no-continue', '--format', format, ...extra,
+      '--max-filesize', String(telegramUploadLimit), '--output', destination.replaceAll('%', '%%'),
+      '--print', `before_dl:%(.{${fields}})j`, '--print', `after_move:%(.{${fields},filepath})j`, '--', url,
+    ], { signal, windowsHide: true, maxBuffer: 4_000_000 }));
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error('yt-dlp executable not found');
+    if (signal.aborted) throw signal.reason;
+    const detail = typeof error.stderr === 'string'
+      ? error.stderr.split(/\r?\n/).findLast((line) => line.startsWith('ERROR:'))
+      : null;
+    if (detail) {
+      const description = detail.slice('ERROR:'.length).trim().replace(/https?:\/\/\S+/gi, '[URL]').slice(0, 300);
+      if (youtube && /requested format is not available|no suitable formats|no video formats found|ffmpeg is not installed/i.test(description)) {
+        throw new DownloadError(`yt-dlp: ${description}`, 'unsupported');
+      }
+      const status = Number(description.match(/\bHTTP Error (\d{3})\b/i)?.[1]) || undefined;
+      throw Object.assign(new Error(`yt-dlp: ${description}`), { status });
+    }
+    throw new Error(`yt-dlp exited with code ${error.code ?? 'unknown'}`);
+  }
+  const rows = stdout.trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+  const complete = rows.findLast((info) => info.filepath);
+  const info = complete ?? rows.at(-1);
+  const oversized = !complete && (info?.filesize ?? info?.filesize_approx ?? 0) > telegramUploadLimit;
+  if (!complete && !oversized) throw new Error('yt-dlp did not download a file');
+  return {
+    id: info.id == null ? null : String(info.id), title: info.title, author: info.uploader || info.creator,
+    duration: info.duration, thumbnail: info.thumbnail, url: info.url || (youtube ? url : null),
+    hd: info.height >= 720, oversized,
+  };
+}
+
+function nativeProvider(config, extractors) {
+  return ['yt-dlp', (url) => [{
+    async download(destination, signal) {
+      const until = AbortSignal.any([signal, AbortSignal.timeout(120_000 + config.providerTimeout)]);
+      if (extractors !== 'youtube') return ytDlp(config.ytDlpPath, extractors, url, destination, until);
+
+      // FFmpeg and yt-dlp may leave separate audio and video files on a failed merge.
+      const directory = await mkdtemp(join(dirname(destination), 'shorts-'));
+      const output = join(directory, 'video.mp4');
+      try {
+        const video = await ytDlp(config.ytDlpPath, extractors, url, output, until);
+        if (!video.oversized) await rename(output, destination);
+        return video;
+      } finally {
+        await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+      }
+    },
+  }]];
+}
+
+export function createProviders(config) {
+  return [
+    ['tikwm', tikwm], ['tiklydown', tiklydown], ['musicaldown', musicaldown], ['snaptik', snaptik],
+    ['ssstik', ssstik], ['dlpanda', dlpanda], nativeProvider(config, 'TikTok,vm.tiktok'),
+  ];
+}
+
+export function createInstagramProviders(config) {
+  const providers = [];
+  if (config.rapidApiKey) {
+    providers.push(['instagram-looter2', (url, signal) => instagramLooter(url, config.rapidApiKey, signal)]);
+  }
+  providers.push(nativeProvider(config, 'Instagram,InstagramIOS'));
+  return providers;
+}
+
+export function createYouTubeProviders(config) {
+  return [nativeProvider(config, 'youtube')];
+}
+
+export function normalizeVideo(candidate, provider, id) {
+  const url = httpsUrl(candidate.url, candidate.baseUrl).href;
+  const duration = Math.floor(Number(candidate.duration));
+  return {
+    id: id ?? (/^\d+$/.test(candidate.id ?? '') ? candidate.id : null),
+    url, provider, hd: Boolean(candidate.hd),
+    title: typeof candidate.title === 'string' ? candidate.title.slice(0, 2000) : null,
+    author: typeof candidate.author === 'string' ? candidate.author.slice(0, 500) : null,
+    duration: Number.isSafeInteger(duration) && duration > 0 ? duration : null,
+    music: typeof candidate.music === 'string' ? candidate.music : null,
+    thumbnail: typeof candidate.thumbnail === 'string' ? candidate.thumbnail : null,
+    headers: Object.fromEntries(Object.entries(candidate.headers ?? {}).filter(([name, value]) =>
+      ['user-agent', 'referer', 'origin', 'accept', 'accept-language'].includes(name.toLowerCase()) &&
+      typeof value === 'string').map(([name, value]) => [name.toLowerCase(), value])),
+  };
+}

@@ -1,0 +1,30 @@
+.env
+.env.*
+!.env.example
+/data/
+/node_modules/
+/work/
+
+# Runtime files when configured outside data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+*.log.*
+*.mp4
+*.m4a
+*.part
+
+# Local credentials and metadata
+*cookies*.txt
+*.pem
+*.key
+*.p12
+*.pfx
+.npmrc
+.DS_Store
+Thumbs.db
+Desktop.ini
