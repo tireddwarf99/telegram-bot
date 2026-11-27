@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { poll, startWebhook } from '../src/app.js';
 import { createBot } from '../src/bot.js';
+import { loadConfig } from '../src/config.js';
 import { Database } from '../src/database.js';
 import { createDownloads, findLinks } from '../src/downloads.js';
 import { instagramLooter } from '../src/instagram.js';
@@ -34,6 +37,32 @@ async function fixture(t) {
   await mkdir(config.tempDir);
   return { dir, config };
 }
+
+test('node index.js starts from the repository root and reaches configuration validation', async (t) => {
+  const { dir } = await fixture(t);
+  const entry = fileURLToPath(new URL('../index.js', import.meta.url));
+  const result = spawnSync(process.execPath, [entry], {
+    cwd: dir, env: { ...process.env, BOT_TOKEN: '', TELEGRAM_API: '' }, encoding: 'utf8',
+  });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Set BOT_TOKEN or TELEGRAM_API/);
+});
+
+test('existing hosted settings activate the webhook and accept the legacy Telegram token', () => {
+  const token = '123456:' + 'x'.repeat(30);
+  const env = { TELEGRAM_API: token, RENDER_EXTERNAL_URL: 'https://bot.example.com', PORT: '10100' };
+  const config = loadConfig(env);
+  assert.equal(config.token, token);
+  assert.equal(config.mode, 'webhook');
+  assert.equal(config.webhookUrl, 'https://bot.example.com/webhook');
+  assert.match(config.webhookSecret, /^[a-f0-9]{64}$/);
+  assert.equal(config.port, 10100);
+  assert.equal(config.maxDownloads, 1);
+  assert.equal(loadConfig({ ...env, TELEGRAM_WEBHOOK_SECRET: 'existing-secret-123' }).webhookSecret, 'existing-secret-123');
+  assert.equal(loadConfig({ ...env, BOT_MODE: 'polling' }).mode, 'polling');
+  assert.equal(loadConfig({ BOT_TOKEN: token }).mode, 'polling');
+});
 
 test('a batch falls back across providers and shares a file until every delivery is done', async (t) => {
   const { config } = await fixture(t);

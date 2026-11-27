@@ -1,7 +1,11 @@
+import { createHmac } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
+import { fileURLToPath } from 'node:url';
 
 export const telegramUploadLimit = 50_000_000;
 export const allowedUpdates = ['message', 'callback_query'];
+const installedYtDlp = fileURLToPath(new URL('../.runtime/yt-dlp', import.meta.url));
 
 function integer(env, name, defaultValue, min, max) {
   const value = env[name]?.trim() || String(defaultValue);
@@ -13,24 +17,28 @@ function integer(env, name, defaultValue, min, max) {
 }
 
 export function loadConfig(env = process.env) {
-  const token = env.BOT_TOKEN?.trim();
+  const token = env.BOT_TOKEN?.trim() || env.TELEGRAM_API?.trim();
   if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(token ?? '')) {
-    throw new Error('Set BOT_TOKEN in .env or in the environment using your token from @BotFather.');
+    throw new Error('Set BOT_TOKEN or TELEGRAM_API to your token from @BotFather.');
   }
 
-  const mode = env.BOT_MODE?.trim() || 'polling';
+  const hostedUrl = env.RENDER_EXTERNAL_URL?.trim();
+  const mode = env.BOT_MODE?.trim() || (hostedUrl ? 'webhook' : 'polling');
   if (mode !== 'polling' && mode !== 'webhook') {
     throw new Error('BOT_MODE must be polling or webhook.');
   }
 
-  const webhookSecret = env.WEBHOOK_SECRET?.trim();
+  let webhookSecret = env.WEBHOOK_SECRET?.trim() || env.TELEGRAM_WEBHOOK_SECRET?.trim();
   let webhookUrl;
   if (mode === 'webhook') {
-    const base = env.WEBHOOK_BASE_URL?.trim() || env.RENDER_EXTERNAL_URL;
+    const base = env.WEBHOOK_BASE_URL?.trim() || hostedUrl;
     const url = URL.parse(base ?? '');
     if (url?.protocol !== 'https:' || url.username || url.password ||
         !['', '443', '80', '88', '8443'].includes(url.port)) {
       throw new Error('Webhook mode requires WEBHOOK_BASE_URL or RENDER_EXTERNAL_URL with a public HTTPS URL.');
+    }
+    if (!webhookSecret && hostedUrl) {
+      webhookSecret = createHmac('sha256', token).update('render-telegram-webhook').digest('hex');
     }
     if (!/^[A-Za-z0-9_-]{16,256}$/.test(webhookSecret ?? '')) {
       throw new Error('Set WEBHOOK_SECRET to 16–256 letters, digits, underscores or hyphens.');
@@ -47,6 +55,11 @@ export function loadConfig(env = process.env) {
     throw new Error('LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR.');
   }
 
+  const configuredYtDlp = env.YTDLP_PATH?.trim();
+  const ytDlpPath = (!configuredYtDlp || configuredYtDlp === 'yt-dlp') && hostedUrl && existsSync(installedYtDlp)
+    ? installedYtDlp
+    : configuredYtDlp || 'yt-dlp';
+
   return {
     token,
     mode,
@@ -61,8 +74,8 @@ export function loadConfig(env = process.env) {
     providerTimeout: integer(env, 'PROVIDER_TIMEOUT', 25, 1, 300) * 1000,
     maxUploadBytes: integer(env, 'MAX_UPLOAD_BYTES', telegramUploadLimit, 1, telegramUploadLimit),
     cacheTtl: integer(env, 'CACHE_TTL_SECONDS', 86400, 0, 31_536_000),
-    maxDownloads: integer(env, 'MAX_CONCURRENT_DOWNLOADS', 0, 0, 1000),
-    ytDlpPath: env.YTDLP_PATH || 'yt-dlp',
+    maxDownloads: integer(env, 'MAX_CONCURRENT_DOWNLOADS', hostedUrl ? 1 : 0, 0, 1000),
+    ytDlpPath,
     rapidApiKey: env.RAPID_API_KEY?.trim(),
   };
 }

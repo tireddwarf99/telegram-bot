@@ -6,6 +6,7 @@
   "engines": { "node": ">=24" },
   "scripts": {
     "start": "node src/index.js",
+    "postinstall": "node scripts/install-ytdlp.js",
     "test": "node --test"
   }
 }

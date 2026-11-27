@@ -1,15 +1,13 @@
 services:
   - type: web
-    name: tiktok-chat-bot
-    runtime: docker
+    name: telegram-bot
+    runtime: node
     plan: free
+    buildCommand: npm ci
+    startCommand: node index.js
     healthCheckPath: /health
     envVars:
-      - key: BOT_TOKEN
-        sync: false
-      - key: ADMIN_IDS
-        sync: false
-      - key: WEBHOOK_SECRET
+      - key: TELEGRAM_API
         sync: false
       - key: BOT_MODE
         value: webhook
