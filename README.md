@@ -1,13 +1,23 @@
 # TikTok, Instagram Reels и YouTube Shorts в Telegram
 
-Принимает ссылки на TikTok, Instagram Reels и YouTube Shorts и публикует видео отдельными сообщениями в том же чате или теме. Во время обработки Telegram показывает системный статус отправки файла. Под видео остаётся имя отправителя моноширинным шрифтом. После отправки всех видео бот удаляет сообщение со ссылками. Поддерживает короткие и мобильные ссылки TikTok, ссылки Instagram вида `/reel/`, `/reels/` и `/share/reel/`, а также YouTube вида `youtube.com/shorts/<id>`. Ссылки можно вставлять в текст сообщения и подпись. Бот написан на JavaScript для **Node.js 24+** и использует Telegram Bot API и встроенный SQLite.
+Бот для Telegram на **Node.js 24+**. Скачивает публичные видео по ссылкам из сообщения или подписи и публикует их отдельными сообщениями в том же чате или теме. Во время обработки Telegram показывает статус отправки файла. Под видео отображается имя отправителя моноширинным шрифтом без ссылки на профиль.
+
+| Платформа | Какие ссылки принимает бот |
+| --- | --- |
+| TikTok | Полные ссылки на видео, мобильные ссылки, `vt.tiktok.com` и `vm.tiktok.com` |
+| Instagram | `instagram.com/reel/…`, `/reels/…` и `/share/reel/…` |
+| YouTube | `youtube.com/shorts/…`, включая мобильный домен |
+
+В одном сообщении можно прислать ссылки с разных платформ. Бот удаляет исходное сообщение, когда отправлены все видео. При сбое исходная ссылка остаётся в чате.
 
 ## Запуск на Windows
 
 1. Создайте бота через [@BotFather](https://t.me/BotFather).
-2. Скопируйте настройки и откройте их в редакторе из PowerShell.
+2. Клонируйте репозиторий и создайте локальный файл настроек в PowerShell.
 
    ```powershell
+   git clone https://github.com/tireddwarf99/telegram-bot.git
+   Set-Location telegram-bot
    Copy-Item .env.example .env
    notepad .env
    ```
@@ -45,10 +55,10 @@
 
 - Для TikTok бот использует цепочку TikWM → Tiklydown → MusicalDown → SnapTik → SSSTik → DLPanda → `yt-dlp`. Для Instagram Reels используются Instagram Looter2 и `yt-dlp`. YouTube Shorts скачиваются через `yt-dlp`. Доступность провайдеров зависит от их ответа и сети хостинга.
 - Ролики до 50 МБ загружаются через Telegram Bot API. Если `MAX_UPLOAD_BYTES` ниже 50 МБ, ролики между этим порогом и лимитом отправляются как документы. Для более крупных видео бот пытается подобрать меньшую версию. Для Shorts, которые всё равно превышают лимит, бот сообщает об ограничении и оставляет исходную ссылку в чате.
-- SQLite хранит пользователей, баны, историю, счётчики, метаданные и `file_id`. Успешно отправленный файл можно повторить без исходящего трафика на его загрузку. Если Telegram отклонил старый `file_id`, бот пробует скачать файл заново. Для переноса базы из Python остановите исходный процесс и сделайте резервную копию базы SQLite перед первым запуском Node-версии.
+- SQLite хранит пользователей, баны, историю, счётчики и кэш видео. При повторной отправке бот использует сохранённый `file_id`, чтобы Telegram взял готовый файл со своего сервера. Если Telegram отклоняет сохранённый идентификатор, бот скачивает видео заново.
 - `MAX_CONCURRENT_DOWNLOADS=0` означает отсутствие локального ограничения. Для Render задано `1`. `PROVIDER_TIMEOUT` и `CACHE_TTL_SECONDS` задаются в секундах. `CACHE_TTL_SECONDS=0` отключает кэш.
 - Всем доступны `/start`, `/help`, `/about` и `/stats`. Администраторы могут использовать `/broadcast <текст>`, `/adminstats`, `/clearcache`, `/logs`, `/ban <user_id>`, `/unban <user_id>` и `/restart`.
 
 `npm.cmd test` запускает локальные проверки на Windows. На Linux и macOS используйте `npm start` и `npm test`. Тесты используют SQLite и имитацию Telegram API и провайдеров.
 
-Цепочка TikTok основана на [cappiavi/tiktok-downloader](https://github.com/cappiavi/tiktok-downloader). Интеграция Instagram Looter2 и тексты сообщений об ошибках взяты из [tireddwarf99/telegram-bot](https://github.com/tireddwarf99/telegram-bot).
+Цепочка TikTok основана на [cappiavi/tiktok-downloader](https://github.com/cappiavi/tiktok-downloader). Интеграция Instagram Looter2 и формулировки ошибок перенесены из предыдущей версии бота.
