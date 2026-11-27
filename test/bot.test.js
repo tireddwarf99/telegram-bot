@@ -275,7 +275,7 @@ test('group videos are standalone with the sender caption and only replace succe
   await bot.handle({ message: message(missingShort, 88, 107) });
   const shortFailure = calls.slice(shortFailureStart);
   assert.ok(shortFailure.some(({ method, params }) =>
-    method === 'sendMessage' && params.text === 'НЕ НАШЁЛ НОРМАЛЬНЫЙ ФОРМАТ ДЛЯ СКАЧКИ'));
+    method === 'sendMessage' && params.text === 'НОУ ВИДЕОС ДЛЯ ТЕБЯ'));
   assert.ok(!shortFailure.some(({ method }) => method === 'deleteMessage'));
 
   await bot.handle({ message: message('/ban 88', 77) });
@@ -312,6 +312,8 @@ test('Instagram Looter2 sends the key only to its API host and classifies the re
   await assert.rejects(fetchReel(null, 403), (error) => error.status === 403 &&
     mediaErrorText(error, 'instagram') === mediaMessages.instagramFailure);
   assert.equal(mediaErrorText(remoteError(503), 'tiktok'), mediaMessages.tiktokTemporary);
+  assert.equal(mediaErrorText(remoteError(503), 'youtube'), 'ютуб лёг нахуй, кинь ссылку через пару минут');
+  assert.equal(mediaErrorText(new Error('download failed'), 'youtube'), 'поломал теперь чини сам хуесос');
   assert.equal(mediaErrorText({ code: 413 }, 'youtube'), mediaMessages.tooLarge);
 });
 

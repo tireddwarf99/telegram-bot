@@ -22,10 +22,9 @@ export const mediaMessages = {
   instagramUnsupported: 'пошёл на хуй',
   instagramEmpty: 'ну и зачем ты это скинул????????? ТУТ НИХУЯ',
   instagramFailure: 'Произошла ошибка: ты родился и высрал эту хуйню мне в чат',
-  tiktokEmpty: 'НОУ ВИДЕОС ДЛЯ ТЕБЯ',
+  noVideo: 'НОУ ВИДЕОС ДЛЯ ТЕБЯ',
   tiktokTemporary: 'тикток с запасным загрузчиком легли нахуй, кинь ссылку через пару минут',
-  youtubeFailure: 'НЕ СМОГ СКАЧАТЬ ЭТОТ ШОРТС',
-  youtubeUnsupported: 'НЕ НАШЁЛ НОРМАЛЬНЫЙ ФОРМАТ ДЛЯ СКАЧКИ',
+  youtubeTemporary: 'ютуб лёг нахуй, кинь ссылку через пару минут',
   failure: 'поломал теперь чини сам хуесос',
 };
 
@@ -37,10 +36,11 @@ export function mediaErrorText(error, platform) {
     if (error.reason === 'empty') return mediaMessages.instagramEmpty;
     return mediaMessages.instagramFailure;
   }
-  if (platform === 'youtube') {
-    return error.reason === 'unsupported' ? mediaMessages.youtubeUnsupported : mediaMessages.youtubeFailure;
+  if (error.reason === 'empty' || (platform === 'youtube' && error.reason === 'unsupported')) {
+    return mediaMessages.noVideo;
   }
-  if (error.reason === 'empty') return mediaMessages.tiktokEmpty;
-  if (error.reason === 'temporary' || isTransient(error)) return mediaMessages.tiktokTemporary;
+  if (error.reason === 'temporary' || isTransient(error)) {
+    return platform === 'youtube' ? mediaMessages.youtubeTemporary : mediaMessages.tiktokTemporary;
+  }
   return mediaMessages.failure;
 }
