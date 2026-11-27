@@ -1,19 +1,19 @@
-# TikTok, Instagram Reels и YouTube Shorts в Telegram
+# TikTok, Instagram Reels, and YouTube Shorts for Telegram
 
-Бот для Telegram на **Node.js 24+**. Скачивает публичные видео по ссылкам из сообщения или подписи и публикует их отдельными сообщениями в том же чате или теме. Во время обработки Telegram показывает статус отправки файла. Под видео отображается имя отправителя моноширинным шрифтом без ссылки на профиль.
+A Telegram bot built with **Node.js 24+**. It downloads public videos from links in messages and captions, then posts each video as a separate message in the same chat or topic. Telegram shows a file upload status while the bot works. Each video caption displays the sender's name in monospace, without linking to their profile.
 
-| Платформа | Какие ссылки принимает бот |
+| Platform | Supported links |
 | --- | --- |
-| TikTok | Полные ссылки на видео, мобильные ссылки, `vt.tiktok.com` и `vm.tiktok.com` |
-| Instagram | `instagram.com/reel/…`, `/reels/…` и `/share/reel/…` |
-| YouTube | `youtube.com/shorts/…`, включая мобильный домен |
+| TikTok | Full video links, mobile links, `vt.tiktok.com`, and `vm.tiktok.com` |
+| Instagram | `instagram.com/reel/…`, `/reels/…`, and `/share/reel/…` |
+| YouTube | `youtube.com/shorts/…`, including the mobile domain |
 
-В одном сообщении можно прислать ссылки с разных платформ. Бот удаляет исходное сообщение, когда отправлены все видео. При сбое исходная ссылка остаётся в чате.
+You can send links from different platforms in one message. The bot deletes the original message after it sends every video. If a download or upload fails, the original message stays in the chat.
 
-## Запуск на Windows
+## Run on Windows
 
-1. Создайте бота через [@BotFather](https://t.me/BotFather).
-2. Клонируйте репозиторий и создайте локальный файл настроек в PowerShell.
+1. Create a bot with [@BotFather](https://t.me/BotFather).
+2. Clone the repository and create a local configuration file in PowerShell.
 
    ```powershell
    git clone https://github.com/tireddwarf99/telegram-bot.git
@@ -22,43 +22,43 @@
    notepad .env
    ```
 
-3. Введите свой токен в `BOT_TOKEN` и сохраните файл. При необходимости задайте `ADMIN_IDS` как список числовых Telegram ID через запятую. Затем запустите бота.
+3. Set `BOT_TOKEN` and save the file. To enable admin commands, set `ADMIN_IDS` to a comma-separated list of numeric Telegram user IDs. Then start the bot.
 
    ```powershell
    npm.cmd start
    ```
 
-4. Добавьте бота в группу как администратора с правом **«Удаление сообщений»**. Оно нужно, чтобы удалять исходные сообщения участников. В личном чате достаточно отправить ссылку.
+4. For group chats, add the bot as an administrator with the **Delete messages** permission so it can remove members' original messages. In a private chat, send the bot a link.
 
-Для Instagram можно задать `RAPID_API_KEY` с доступом к **Instagram Looter2** на RapidAPI. Бот использует `yt-dlp` как резерв для TikTok и Instagram и пробует его сразу для Instagram без ключа.
+For Instagram, you can set `RAPID_API_KEY` to a RapidAPI key with access to **Instagram Looter2**. The bot uses `yt-dlp` as a fallback for TikTok and Instagram and uses it directly for Instagram if you omit the key.
 
-Для Shorts установите актуальный официальный `yt-dlp.exe` или пакет `yt-dlp[default]` через pip. Добавьте загрузчик в `PATH` или укажите путь в `YTDLP_PATH`. Бот передаёт `--js-runtimes node`, а FFmpeg из `PATH` используется для объединения раздельных видео и аудио. Для Shorts ключ API не требуется. [Настройка yt-dlp для YouTube](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
+For Shorts, install the latest official `yt-dlp.exe` or install `yt-dlp[default]` with pip. Add the executable to `PATH` or set `YTDLP_PATH` to its location. The bot passes `--js-runtimes node` and uses FFmpeg from `PATH` to merge separate video and audio tracks. Shorts do not require an API key. [Set up yt-dlp for YouTube](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
 
 ## Docker
 
-Заполните `.env` по образцу и выполните `docker compose up -d --build`. Образ включает `yt-dlp` с EJS и FFmpeg. Для логов используйте `docker compose logs -f bot`. SQLite сохраняется в томе `bot-data`. Для локального запуска на одной машине используйте один экземпляр на токен.
+Fill in `.env` using the template and run `docker compose up -d --build`. The image includes `yt-dlp` with EJS and FFmpeg. Use `docker compose logs -f bot` to follow the logs. SQLite data is stored in the `bot-data` volume. Run one bot instance per token.
 
-## Render Free
+## Webhook mode
 
-1. Опубликуйте исходники из Git. `.gitignore` исключает локальный `.env`, базы SQLite, логи и временные файлы. Для настройки используйте шаблон `.env.example`. В Render создайте **Blueprint** из своего репозитория или **Web Service** с такими же настройками, как в `render.yaml`.
-2. Задайте `BOT_TOKEN`, `ADMIN_IDS` и `WEBHOOK_SECRET`. Для Instagram Looter2 добавьте `RAPID_API_KEY` вручную в переменные окружения Render. Команда ниже создаст случайный секрет для webhook.
+1. Set `BOT_MODE=webhook`, `WEBHOOK_BASE_URL` to your public HTTPS URL, and `PORT` to your service's listening port.
+2. Set `BOT_TOKEN` and `WEBHOOK_SECRET`. Generate a random webhook secret with this command.
 
    ```powershell
    node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
    ```
 
-3. Render подставит `PORT` и `RENDER_EXTERNAL_URL`. Бот сам зарегистрирует `/webhook` через Telegram Bot API. Маршрут `/health` используется для проверки готовности. Локальный polling с этим токеном следует остановить до запуска webhook.
+3. Stop any polling instance that uses the same token, then start the webhook instance. The bot registers `/webhook` through the Telegram Bot API. Use `/health` to check readiness.
 
-На бесплатном инстансе Render первая ссылка после простоя может ждать холодного запуска. SQLite, кэш `file_id`, локальные логи и настройки банов сбрасываются при засыпании, рестарте инстанса или редеплое. Если данные должны сохраняться, используйте постоянный диск на подходящем тарифе или внешнюю БД. Отправка новых файлов в Telegram учитывается в исходящем трафике. [Ограничения Render Free](https://render.com/docs/free#free-web-services)
+Keep `.env`, SQLite databases, logs, and temporary files local. Git ignores these files. Use persistent storage for SQLite if your deployment replaces its local filesystem on restart.
 
-## Возможности и настройки
+## Features and settings
 
-- Для TikTok бот использует цепочку TikWM → Tiklydown → MusicalDown → SnapTik → SSSTik → DLPanda → `yt-dlp`. Для Instagram Reels используются Instagram Looter2 и `yt-dlp`. YouTube Shorts скачиваются через `yt-dlp`. Доступность провайдеров зависит от их ответа и сети хостинга.
-- Ролики до 50 МБ загружаются через Telegram Bot API. Если `MAX_UPLOAD_BYTES` ниже 50 МБ, ролики между этим порогом и лимитом отправляются как документы. Для более крупных видео бот пытается подобрать меньшую версию. Для Shorts, которые всё равно превышают лимит, бот сообщает об ограничении и оставляет исходную ссылку в чате.
-- SQLite хранит пользователей, баны, историю, счётчики и кэш видео. При повторной отправке бот использует сохранённый `file_id`, чтобы Telegram взял готовый файл со своего сервера. Если Telegram отклоняет сохранённый идентификатор, бот скачивает видео заново.
-- `MAX_CONCURRENT_DOWNLOADS=0` означает отсутствие локального ограничения. Для Render задано `1`. `PROVIDER_TIMEOUT` и `CACHE_TTL_SECONDS` задаются в секундах. `CACHE_TTL_SECONDS=0` отключает кэш.
-- Всем доступны `/start`, `/help`, `/about` и `/stats`. Администраторы могут использовать `/broadcast <текст>`, `/adminstats`, `/clearcache`, `/logs`, `/ban <user_id>`, `/unban <user_id>` и `/restart`.
+- For TikTok, the bot tries TikWM → Tiklydown → MusicalDown → SnapTik → SSSTik → DLPanda → `yt-dlp`. It uses Instagram Looter2 and `yt-dlp` for Instagram Reels, and `yt-dlp` for YouTube Shorts. Provider availability depends on their responses and the network where the bot runs.
+- The bot uploads videos up to 50 MB through the Telegram Bot API. If `MAX_UPLOAD_BYTES` is below 50 MB, it sends videos between that threshold and the API limit as documents. For larger videos, the bot tries to find a smaller version. If a Short still exceeds the limit, the bot reports the size error and leaves the original link in the chat.
+- SQLite stores users, bans, download history, counters, and cached video information. On repeat requests, the bot uses the saved `file_id` to resend a file already stored by Telegram. If Telegram rejects that identifier, the bot downloads the video again.
+- `MAX_CONCURRENT_DOWNLOADS=0` disables the local concurrency limit. `PROVIDER_TIMEOUT` and `CACHE_TTL_SECONDS` are measured in seconds. Set `CACHE_TTL_SECONDS=0` to disable the cache.
+- Everyone can use `/start`, `/help`, `/about`, and `/stats`. Administrators can also use `/broadcast <text>`, `/adminstats`, `/clearcache`, `/logs`, `/ban <user_id>`, `/unban <user_id>`, and `/restart`.
 
-`npm.cmd test` запускает локальные проверки на Windows. На Linux и macOS используйте `npm start` и `npm test`. Тесты используют SQLite и имитацию Telegram API и провайдеров.
+Run `npm.cmd test` on Windows. On Linux and macOS, use `npm start` and `npm test`. The tests use SQLite and mock the Telegram API and download providers.
 
-Цепочка TikTok основана на [cappiavi/tiktok-downloader](https://github.com/cappiavi/tiktok-downloader). Интеграция Instagram Looter2 и формулировки ошибок перенесены из предыдущей версии бота.
+The TikTok provider chain is based on [cappiavi/tiktok-downloader](https://github.com/cappiavi/tiktok-downloader). The Instagram Looter2 integration and error messages come from the previous version of this bot.
