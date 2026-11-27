@@ -35,6 +35,7 @@ function trim(value, count) {
 }
 
 function senderCaption(message) {
+  if (message.chat.type !== 'group' && message.chat.type !== 'supergroup') return {};
   const { first_name: first, last_name: last, username } = message.from;
   const name = message.sender_chat?.title || [first, last].filter(Boolean).join(' ') || username || '';
   const caption = trim(name.replace(/\s+/g, ' ').trim(), 256);

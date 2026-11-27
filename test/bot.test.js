@@ -237,7 +237,7 @@ test('group videos are standalone with the sender caption and only replace succe
   const sender = 'Ира 😀 <& Петрова';
   const codeEntities = [{ type: 'code', offset: 0, length: sender.length }];
   const message = (text, id = 88, messageId = 101) => ({
-    text, message_id: messageId, chat: { id: -100111 },
+    text, message_id: messageId, chat: { id: -100111, type: 'supergroup' },
     from: { id, first_name: 'Ира 😀 <&', last_name: 'Петрова', username: 'account' },
     is_topic_message: true, message_thread_id: 17,
   });
@@ -307,6 +307,16 @@ test('group videos are standalone with the sender caption and only replace succe
     method === 'sendMessage' && params.text === 'НОУ ВИДЕОС ДЛЯ ТЕБЯ'));
   assert.ok(!shortFailure.some(({ method }) => method === 'deleteMessage'));
 
+  const privateStart = calls.length;
+  await bot.handle({ message: {
+    ...message(`${post} ${reel}`, 88, 108), chat: { id: 88, type: 'private' }, is_topic_message: false,
+  } });
+  const privateUploads = calls.slice(privateStart).filter(({ method }) => ['sendVideo', 'sendDocument'].includes(method));
+  assert.deepEqual(privateUploads.map(({ method }) => method).sort(), ['sendDocument', 'sendVideo']);
+  for (const { params } of privateUploads) {
+    assert.ok(!('caption' in params) && !('caption_entities' in params));
+  }
+
   await bot.handle({ message: message('/ban 88', 77) });
   const count = calls.length;
   await bot.handle({ message: message(post) });
@@ -314,7 +324,7 @@ test('group videos are standalone with the sender caption and only replace succe
   await bot.handle({ message: message('/unban 88', 77) });
   await bot.handle({ message: message('/restart@TestDownloaderBot', 77) });
   assert.equal(restartCount, 1);
-  assert.equal(db.stats().total_downloads, 8);
+  assert.equal(db.stats().total_downloads, 10);
   assert.equal(db.stats().total_failed, 2);
   assert.deepEqual(await readdir(config.tempDir), []);
 });

@@ -1,6 +1,6 @@
 # TikTok, Instagram Reels, and YouTube Shorts for Telegram
 
-A Telegram bot built with **Node.js 24+**. It downloads public videos from links in messages and captions, then posts each video as a separate message in the same chat or topic. Telegram shows a file upload status while the bot works. Each video caption displays the sender's name in monospace, without linking to their profile.
+A Telegram bot built with **Node.js 24+**. It downloads public videos from links in messages and captions, then posts each video as a separate message in the same chat or topic. Telegram shows a file upload status while the bot works. In group chats, the video caption displays the sender's name in monospace without a profile link.
 
 | Platform | Supported links |
 | --- | --- |
