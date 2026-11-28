@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { telegramUploadLimit } from './config.js';
-import { browserHeaders, getResponse, tiktokHosts } from './http.js';
+import { browserHeaders, getResponse, httpsUrl, tiktokHosts } from './http.js';
 import { instagramId, isInstagramReel, resolveInstagram } from './instagram.js';
 import { DownloadError, isTransient, remoteError } from './media-errors.js';
 import {
@@ -13,6 +13,8 @@ import {
 } from './providers.js';
 
 class TooLarge extends Error {}
+const photoUploadLimit = 10_000_000;
+const photoExtensions = new Map([['image/jpeg', 'jpg'], ['image/png', 'png'], ['image/webp', 'webp']]);
 const youtubeHosts = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com']);
 
 function shortId(url) {
@@ -49,35 +51,56 @@ export function findLinks(message) {
 }
 
 async function streamVideo(video, path, signal) {
-  const { response } = await getResponse(video.url, {
-    headers: { ...browserHeaders, referer: 'https://www.tiktok.com/', ...video.headers },
+  const result = await streamMedia(video, path, signal, {
+    kind: 'video',
+    limit: telegramUploadLimit,
+    accepts: (type) => !/^(?:text\/|image\/|audio\/|application\/(?:json|(?:vnd\.apple\.)?mpegurl))/i.test(type),
+    limitError: new TooLarge('Video exceeds the Telegram upload limit'),
+  });
+  return result.size;
+}
+
+async function downloadPhoto(url, path, signal) {
+  const { contentType } = await streamMedia({ url, headers: { accept: 'image/jpeg,image/png,image/webp' } },
+    path, signal, {
+      kind: 'photo',
+      limit: photoUploadLimit,
+      accepts: (type) => photoExtensions.has(type),
+      limitError: new Error('Photo exceeds the Telegram upload limit'),
+    });
+  return { contentType, filename: `tiktok.${photoExtensions.get(contentType)}` };
+}
+
+async function streamMedia(media, path, signal, { kind, limit, accepts, limitError }) {
+  const { response } = await getResponse(media.url, {
+    headers: { ...browserHeaders, referer: 'https://www.tiktok.com/', ...media.headers },
     signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
   });
-  const type = response.headers['content-type'] ?? '';
+  const contentType = (response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
   if (response.statusCode !== 200) {
     response.destroy();
     throw remoteError(response.statusCode);
   }
-  if (/^(?:text\/|image\/|audio\/|application\/(?:json|(?:vnd\.apple\.)?mpegurl))/i.test(type)) {
+  if (!accepts(contentType)) {
     response.destroy();
-    throw new Error('Provider did not return a video file');
+    throw new Error(`Provider did not return a ${kind} file`);
   }
-  if (Number(response.headers['content-length']) > telegramUploadLimit) {
+  if (Number(response.headers['content-length']) > limit) {
     response.destroy();
-    throw new TooLarge('Video exceeds the Telegram upload limit');
+    throw limitError;
   }
 
   let size = 0;
   const counter = new Transform({
     transform(chunk, encoding, callback) {
       size += chunk.length;
-      if (size > telegramUploadLimit) return callback(new TooLarge('Video exceeds the Telegram upload limit'));
+      if (size > limit) return callback(limitError);
       callback(null, chunk);
     },
   });
   await pipeline(response, counter, createWriteStream(path, { flags: 'wx' }), { signal });
-  if (size === 0) throw new Error('Downloaded video is empty');
-  return size;
+  if (size === 0) throw new Error(`Downloaded ${kind} is empty`);
+  return { size, contentType };
 }
 
 function createLimiter(max) {
@@ -101,7 +124,7 @@ export function createDownloads({
   config, db, log, signal,
   providers = createProviders(config), instagramProviders = createInstagramProviders(config),
   youtubeProviders = createYouTubeProviders(config),
-  stream = streamVideo, resolve = resolveTikTok, resolveReel = resolveInstagram,
+  stream = streamVideo, streamPhoto = downloadPhoto, resolve = resolveTikTok, resolveReel = resolveInstagram,
 }) {
   const inflight = new Map();
   const limited = createLimiter(config.maxDownloads);
@@ -112,6 +135,27 @@ export function createDownloads({
       await rm(path, { force: true, recursive });
     } catch (error) {
       log.warn(`Temporary file cleanup failed: ${error.code}`);
+    }
+  }
+
+  async function discardPhotos(photos) {
+    await Promise.all(photos.map(({ path }) => discard(path)));
+  }
+
+  async function materializePhotos(candidate, provider, id) {
+    const urls = candidate.images.map((url) => httpsUrl(url, candidate.baseUrl).href);
+    const photos = [];
+    try {
+      for (const url of urls) {
+        signal.throwIfAborted();
+        const photo = { path: join(config.tempDir, `photo-${randomUUID()}.img`) };
+        photos.push(photo);
+        Object.assign(photo, await streamPhoto(url, photo.path, signal));
+      }
+      return { id, provider, photos };
+    } catch (error) {
+      await discardPhotos(photos);
+      throw error;
     }
   }
 
@@ -180,6 +224,7 @@ export function createDownloads({
         signal.throwIfAborted();
         let video;
         try {
+          if (candidate.images?.length) return await materializePhotos(candidate, name, id);
           video = await materialize(candidate, name, id, cacheKey);
         } catch (error) {
           remember(error);
@@ -225,7 +270,8 @@ export function createDownloads({
       } finally {
         if (--entry.users === 0) {
           inflight.delete(key);
-          await discard(video?.path);
+          if (video?.photos) await discardPhotos(video.photos);
+          else await discard(video?.path);
         }
       }
     },
@@ -235,8 +281,9 @@ export function createDownloads({
       const cutoff = Date.now() - 3_600_000;
       for (const entry of await readdir(config.tempDir, { withFileTypes: true })) {
         const media = entry.isFile() && /^(?:(?:media|tiktok)-[0-9a-f-]{36}|[0-9a-f]{32})\.mp4$/i.test(entry.name);
+        const photo = entry.isFile() && /^photo-[0-9a-f-]{36}\.img$/i.test(entry.name);
         const shorts = entry.isDirectory() && /^shorts-[a-z0-9]{6}$/i.test(entry.name);
-        if (!media && !shorts) continue;
+        if (!media && !photo && !shorts) continue;
         const path = join(config.tempDir, entry.name);
         try {
           if ((await stat(path)).mtimeMs < cutoff) await discard(path, shorts);

@@ -14,7 +14,7 @@ const musicalDown = 'https://musicaldown.com';
 const sssTik = 'https://ssstik.io';
 
 export function videoId(url) {
-  return URL.parse(url)?.pathname.match(/\/(?:video|v)\/(\d+)(?=\/|\.html$|$)/)?.[1] ?? null;
+  return URL.parse(url)?.pathname.match(/\/(?:video|photo|v)\/(\d+)(?=\/|\.html$|$)/)?.[1] ?? null;
 }
 
 export async function resolveTikTok(url, signal) {
@@ -31,8 +31,9 @@ export async function resolveTikTok(url, signal) {
   }
 }
 
-async function getPage(url, signal, { form, referer, cookie } = {}) {
+async function getPage(url, signal, { form, referer, cookie, userAgent } = {}) {
   const headers = { ...browserHeaders, accept: '*/*' };
+  if (userAgent) headers['user-agent'] = userAgent;
   if (referer) headers.referer = referer;
   if (cookie) headers.cookie = cookie;
   let body;
@@ -60,6 +61,9 @@ async function tikwm(url, signal) {
   endpoint.search = new URLSearchParams({ url, hd: '1' });
   const page = await getPage(endpoint, signal);
   const { code, data } = JSON.parse(page.text);
+  if (code === 0 && Array.isArray(data?.images) && data.images.length) {
+    return [{ images: data.images, baseUrl: page.url }];
+  }
   if (code !== 0 || !data?.hdplay && !data?.play) {
     throw new DownloadError('No video in TikWM response', code === 0 ? 'empty' : 'failure');
   }
@@ -87,14 +91,47 @@ async function tiklydown(url, signal) {
   }];
 }
 
+function htmlAttributes(tag) {
+  return Object.fromEntries(Array.from(
+    tag.matchAll(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g),
+    ([, key, doubleQuoted, singleQuoted]) => [key.toLowerCase(), doubleQuoted ?? singleQuoted],
+  ));
+}
+
 function formToken(html, name) {
-  for (const input of html.matchAll(/<input\b[^>]*>/gi)) {
-    const attributes = Object.fromEntries(Array.from(
-      input[0].matchAll(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g),
-      ([, key, doubleQuoted, singleQuoted]) => [key.toLowerCase(), doubleQuoted ?? singleQuoted],
-    ));
+  for (const [input] of html.matchAll(/<input\b[^>]*>/gi)) {
+    const attributes = htmlAttributes(input);
     if (attributes.name === name) return attributes.value;
   }
+}
+
+export async function fxTikTokPhotos(source, signal, loadPage = getPage) {
+  const url = new URL(source);
+  const photo = url.pathname.match(/^\/@[^/]+\/photo\/\d+(?=\/?$)/)?.[0];
+  const short = ['vm.tiktok.com', 'vt.tiktok.com'].includes(url.hostname) &&
+    url.pathname.match(/^\/[A-Za-z0-9_-]+\/?$/)?.[0];
+  const path = photo || short;
+  if (!path) return [];
+
+  let endpoint = new URL(path, 'https://tnktok.com');
+  const images = new Set();
+  for (let index = 1; ; index++) {
+    signal.throwIfAborted();
+    if (index > 1) endpoint.searchParams.set('page', index);
+    const page = await loadPage(endpoint, signal, { userAgent: 'TelegramBot (like TwitterBot)' });
+    if (page.url.hostname !== 'tnktok.com') return [];
+    const tags = Array.from(page.text.matchAll(/<meta\b[^>]*>/gi), ([tag]) => htmlAttributes(tag));
+    if (tags.some(({ property }) => /^og:video(?::|$)/i.test(property ?? ''))) return [];
+
+    const previousSize = images.size;
+    for (const { property, content } of tags) {
+      if (property === 'og:image' && content) images.add(httpsUrl(content, page.url).href);
+    }
+    // fxTikTok repeats the last page when asked for a page beyond the end.
+    if (images.size === previousSize) break;
+    endpoint = new URL(page.url);
+  }
+  return images.size ? [{ images: [...images] }] : [];
 }
 
 function anchors(html) {
@@ -250,7 +287,7 @@ function nativeProvider(config, extractors, execute = runFile) {
 
 export function createProviders(config, execute) {
   return [
-    ['tikwm', tikwm], ['tiklydown', tiklydown], ['musicaldown', musicaldown], ['snaptik', snaptik],
+    ['tikwm', tikwm], ['fxTikTok', fxTikTokPhotos], ['tiklydown', tiklydown], ['musicaldown', musicaldown], ['snaptik', snaptik],
     ['ssstik', ssstik], ['dlpanda', dlpanda], nativeProvider(config, 'TikTok,vm.tiktok', execute),
   ];
 }

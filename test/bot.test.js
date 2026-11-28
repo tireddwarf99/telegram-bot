@@ -14,7 +14,7 @@ import { Database } from '../src/database.js';
 import { createDownloads, findLinks } from '../src/downloads.js';
 import { instagramLooter } from '../src/instagram.js';
 import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
-import { createProviders, createYouTubeProviders } from '../src/providers.js';
+import { createProviders, createYouTubeProviders, fxTikTokPhotos } from '../src/providers.js';
 import { createTelegram } from '../src/telegram.js';
 
 const log = { debug() {}, info() {}, warn() {}, error() {}, tail: () => 'provider <response>' };
@@ -402,6 +402,89 @@ test('Instagram Looter2 sends the key only to its API host and classifies the re
   assert.equal(mediaErrorText(remoteError(503), 'youtube'), 'ютуб лёг нахуй, кинь ссылку через пару минут');
   assert.equal(mediaErrorText(new Error('download failed'), 'youtube'), 'поломал теперь чини сам хуесос');
   assert.equal(mediaErrorText({ code: 413 }, 'youtube'), mediaMessages.tooLarge);
+});
+
+test('fxTikTok collects all carousel pages until the last page repeats', async () => {
+  const signal = new AbortController().signal;
+  const images = Array.from({ length: 12 }, (_, index) => 'https://offload.tnktok.com/image/' + index);
+  const pages = [];
+  const result = await fxTikTokPhotos('https://www.tiktok.com/@example/photo/456', signal, async (url) => {
+    const page = Number(url.searchParams.get('page') ?? 1);
+    pages.push(page);
+    const offset = (Math.min(page, 3) - 1) * 4;
+    return {
+      url,
+      text: images.slice(offset, offset + 4).map((image) => '<meta property="og:image" content="' + image + '">').join(''),
+    };
+  });
+  assert.deepEqual(pages, [1, 2, 3, 4]);
+  assert.deepEqual(result, [{ images }]);
+});
+
+test('TikTok carousels upload photos in order, split albums and delete the source after delivery', async (t) => {
+  const { config } = await fixture(t);
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const signal = new AbortController().signal;
+  const carousel = 'https://www.tiktok.com/@example/photo/456';
+  const single = 'https://www.tiktok.com/@example/photo/457';
+  const baseUrl = 'https://www.tikwm.com/api/';
+  const images = Array.from({ length: 12 }, (_, index) => '/images/' + index + '.jpg');
+  const calls = [];
+  let failUpload = false;
+
+  const downloads = createDownloads({
+    config, db, log, signal,
+    providers: [['tikwm', (url) => [{ baseUrl, images: url === single ? images.slice(0, 1) : images }]]],
+    streamPhoto: async (url, path) => {
+      assert.equal(new URL(url).origin, new URL(baseUrl).origin);
+      await writeFile(path, new URL(url).pathname);
+      return { contentType: 'image/jpeg', filename: 'tiktok.jpg' };
+    },
+  });
+  const telegram = createTelegram('test-token', signal, { fetcher: async (url, options) => {
+    const method = new URL(url).pathname.split('/').at(-1);
+    const request = new Request(url, options);
+    const multipart = request.headers.get('content-type').startsWith('multipart/form-data');
+    const params = multipart ? Object.fromEntries(await request.formData()) : await request.json();
+    const media = params.media ? JSON.parse(params.media) : [];
+    const files = params.photo ? [params.photo] : media.map((photo) => params[photo.media.slice('attach://'.length)]);
+    for (const file of files) assert.equal(file.type, 'image/jpeg');
+    calls.push({ method, params, media, paths: await Promise.all(files.map((file) => file.text())) });
+    if (failUpload && media.length === 2) {
+      return Response.json({ ok: false, error_code: 400, description: 'Photo upload failed' }, { status: 400 });
+    }
+    return Response.json({ ok: true, result: true });
+  } });
+  const bot = createBot({ telegram, botUser: { id: 99 }, db, downloads, config, log, signal });
+  const update = (text, type) => ({ message: {
+    text, message_id: 42, chat: { id: 1, type }, from: { id: 1, first_name: 'Alice' },
+  } });
+
+  await bot.handle(update(carousel, 'supergroup'));
+  const [first, second, deletion] = calls.filter(({ method }) => method !== 'sendChatAction');
+  assert.deepEqual([first.method, second.method, deletion.method], ['sendMediaGroup', 'sendMediaGroup', 'deleteMessage']);
+  assert.deepEqual(first.paths, images.slice(0, 10));
+  assert.deepEqual(second.paths, images.slice(10));
+  assert.equal(first.media[0].caption, 'Alice');
+  assert.deepEqual(first.media[0].caption_entities, [{ type: 'code', offset: 0, length: 5 }]);
+  assert.ok([...first.media.slice(1), ...second.media].every((photo) => photo.caption === undefined));
+  assert.equal(deletion.params.message_id, 42);
+  assert.deepEqual(await readdir(config.tempDir), []);
+
+  calls.length = 0;
+  await bot.handle(update(single, 'private'));
+  const [photo] = calls.filter(({ method }) => method === 'sendPhoto');
+  assert.deepEqual(photo.paths, images.slice(0, 1));
+  assert.equal(photo.params.caption, undefined);
+  assert.deepEqual(await readdir(config.tempDir), []);
+
+  calls.length = 0;
+  failUpload = true;
+  await bot.handle(update(carousel, 'supergroup'));
+  assert.deepEqual(calls.filter(({ method }) => method !== 'sendChatAction').map(({ method }) => method),
+    ['sendMediaGroup', 'sendMediaGroup', 'sendMessage']);
+  assert.deepEqual(await readdir(config.tempDir), []);
 });
 
 test('the chat action repeats while simultaneous requests in the same topic are pending', { timeout: 8000 }, async (t) => {

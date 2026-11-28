@@ -15,24 +15,26 @@ export function isInvalidFile(error) {
 }
 
 export function createTelegram(token, signal, { fetcher = fetch, base = 'https://api.telegram.org' } = {}) {
-  async function call(method, params = {}, { file, signal: requestSignal = signal } = {}) {
+  async function call(method, params = {}, { file, files = file ? [file] : [], signal: requestSignal = signal } = {}) {
     const signals = requestSignal === signal ? [signal] : [requestSignal, signal];
     const stopped = AbortSignal.any(signals);
     let body;
     let headers;
-    if (file) {
+    if (files.length) {
       body = new FormData();
       for (const [name, value] of Object.entries(params)) {
         body.set(name, typeof value === 'object' ? JSON.stringify(value) : String(value));
       }
-      body.set(file.field, await openAsBlob(file.path, { type: 'video/mp4' }), file.filename ?? 'tiktok.mp4');
+      for (const { field, path, contentType = 'video/mp4', filename = 'tiktok.mp4' } of files) {
+        body.set(field, await openAsBlob(path, { type: contentType }), filename);
+      }
     } else {
       headers = { 'content-type': 'application/json' };
       body = JSON.stringify(params);
     }
 
     for (let attempt = 0; ; attempt++) {
-      const timeout = file ? 180_000 : method === 'getUpdates' ? 45_000 : 20_000;
+      const timeout = files.length ? 180_000 : method === 'getUpdates' ? 45_000 : 20_000;
       const requestOptions = {
         method: 'POST', body, headers, signal: AbortSignal.any([stopped, AbortSignal.timeout(timeout)]),
       };

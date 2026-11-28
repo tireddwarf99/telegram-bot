@@ -123,6 +123,25 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
     }
   }
 
+  async function sendPhotos(message, photos) {
+    const chat = target(message);
+    const caption = senderCaption(message);
+    const albumLimit = 10;
+    for (let offset = 0; offset < photos.length; offset += albumLimit) {
+      const batch = photos.slice(offset, offset + albumLimit);
+      const batchCaption = offset === 0 ? caption : {};
+      if (batch.length === 1) {
+        await call('sendPhoto', { ...chat, ...batchCaption }, { file: { ...batch[0], field: 'photo' } });
+        continue;
+      }
+      const files = batch.map((photo, index) => ({ ...photo, field: `photo${index}` }));
+      const media = files.map(({ field }, index) => ({
+        type: 'photo', media: `attach://${field}`, ...(index === 0 ? batchCaption : {}),
+      }));
+      await call('sendMediaGroup', { ...chat, media }, { files });
+    }
+  }
+
   async function processLink(message, url) {
     const platform = linkPlatform(new URL(url));
     const userId = message.from.id;
@@ -130,6 +149,10 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
     let staleFileId;
     const deliver = async (result) => {
       video = result;
+      if (result.photos) {
+        await sendPhotos(message, result.photos);
+        return true;
+      }
       if (result.oversized) {
         const extra = platform !== 'youtube' && result.url.length <= 2048
           ? { reply_markup: { inline_keyboard: [[{ text: '⬇️ Download video', url: result.url }]] } }
