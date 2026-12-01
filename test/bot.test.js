@@ -14,7 +14,7 @@ import { Database } from '../src/database.js';
 import { createDownloads, findLinks } from '../src/downloads.js';
 import { instagramLooter } from '../src/instagram.js';
 import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
-import { createProviders, createYouTubeProviders, fxTikTokPhotos } from '../src/providers.js';
+import { createInstagramProviders, createProviders, createYouTubeProviders, fxTikTokPhotos } from '../src/providers.js';
 import { createTelegram } from '../src/telegram.js';
 
 const log = { debug() {}, info() {}, warn() {}, error() {}, tail: () => 'provider <response>' };
@@ -84,6 +84,52 @@ test('the Shorts link retries once when the proxy closes the connection', async 
   assert.equal(attempts.length, 2);
   assert.notEqual(attempts[0], attempts[1]);
   assert.deepEqual(await readdir(config.tempDir), []);
+});
+
+test('Instagram yt-dlp retries timed out requests over IPv4 without a proxy and avoids duplicate error prefixes', async (t) => {
+  const { config } = await fixture(t);
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const calls = [];
+  const downloads = createDownloads({
+    config, db, log, signal: new AbortController().signal,
+    instagramProviders: createInstagramProviders({ ...config, ytDlpPath: 'yt-dlp' },
+      async (_executable, args) => {
+        calls.push(args);
+        const destination = args[args.indexOf('--output') + 1];
+        if (calls.length === 1) {
+          throw Object.assign(new Error('download failed'), {
+            stderr: "ERROR: [Instagram] DgVHOkco2o3: Unable to download webpage: timed out (caused by TransportError('timed out'))",
+          });
+        }
+        if (args.at(-1).includes('DbQfFvRNx_z')) {
+          throw Object.assign(new Error('download failed'), {
+            stderr: "ERROR: [Instagram] DbQfFvRNx_z: Unable to download webpage: [Errno 104] Connection reset by peer (caused by TransportError('[Errno 104] Connection reset by peer'))",
+          });
+        }
+        await writeFile(destination, 'mock reel');
+        return { stdout: JSON.stringify({ id: 'DgVHOkco2o3', url: media, filepath: destination }) };
+      }),
+  });
+
+  await downloads.withVideo('https://www.instagram.com/reel/DgVHOkco2o3/', async (video) => {
+    assert.equal(video.provider, 'yt-dlp');
+    assert.equal(await readFile(video.path, 'utf8'), 'mock reel');
+  });
+  assert.equal(calls.length, 2);
+  assert.ok(!calls[0].includes('--force-ipv4'));
+  assert.ok(calls[1].includes('--force-ipv4'));
+  assert.equal(calls[0][calls[0].indexOf('--socket-timeout') + 1], '15');
+
+  await assert.rejects(
+    downloads.withVideo('https://www.instagram.com/reel/DbQfFvRNx_z/', async () => {}),
+    (error) => error.reason === 'temporary' &&
+      error.message.startsWith('yt-dlp: [Instagram] DbQfFvRNx_z:') &&
+      !error.message.includes('yt-dlp: yt-dlp:'),
+  );
+  assert.equal(calls.length, 4);
+  assert.ok(!calls[2].includes('--force-ipv4'));
+  assert.ok(calls[3].includes('--force-ipv4'));
 });
 
 test('node index.js starts from the repository root and reaches configuration validation', async (t) => {
