@@ -3,10 +3,7 @@ import { findLinks, linkPlatform } from './downloads.js';
 import { mediaErrorText, mediaMessages } from './media-errors.js';
 import { isInvalidFile, TelegramError } from './telegram.js';
 
-const welcome = [
-  '👋 <b>TikTok, Instagram &amp; YouTube Downloader</b>',
-  'Send a TikTok, Instagram Reel or YouTube Short link to get the video in this chat.',
-].join('\n\n');
+const welcome = 'кидай сюда тиктоки, шортсы и рилсы, остальное нахуй не надо';
 const help = [
   '❓ <b>How to download a video</b>',
   'Paste a TikTok, Instagram Reel or YouTube Short link. You can send several links in one message.',
