@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { telegramUploadLimit } from './config.js';
 import { browserHeaders, getResponse, httpsUrl, readText, tiktokHosts } from './http.js';
-import { instagramLooter } from './instagram.js';
+import { instagramLooter, kkInstagram } from './instagram.js';
 import { DownloadError, isTransient, remoteError } from './media-errors.js';
 
 const runFile = promisify(execFile);
@@ -301,7 +301,7 @@ export function createInstagramProviders(config, execute) {
   if (config.rapidApiKey) {
     providers.push(['instagram-looter2', (url, signal) => instagramLooter(url, config.rapidApiKey, signal)]);
   }
-  providers.push(nativeProvider(config, 'Instagram,InstagramIOS', execute));
+  providers.push(['kkinstagram', kkInstagram], nativeProvider(config, 'Instagram,InstagramIOS', execute));
   return providers;
 }
 

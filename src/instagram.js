@@ -36,6 +36,17 @@ export async function resolveInstagram(url, signal) {
   }
 }
 
+export function kkInstagram(url) {
+  const id = instagramId(url);
+  if (!id) return [];
+  const shortcode = id.slice('instagram:'.length);
+  return [{
+    id: shortcode,
+    url: `https://kkinstagram.com/reel/${shortcode}/`,
+    headers: { 'user-agent': 'TelegramBot (like TwitterBot)', referer: 'https://www.instagram.com/' },
+  }];
+}
+
 export async function instagramLooter(url, key, signal, request = getResponse) {
   const endpoint = new URL(`https://${looterHost}/post-dl`);
   endpoint.searchParams.set('link', url);

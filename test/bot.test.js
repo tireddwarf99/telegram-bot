@@ -91,8 +91,13 @@ test('Instagram yt-dlp retries timed out requests over IPv4 without a proxy and 
   const db = new Database(':memory:');
   t.after(() => db.close());
   const calls = [];
+  const streamed = [];
   const downloads = createDownloads({
     config, db, log, signal: new AbortController().signal,
+    stream: async (video) => {
+      streamed.push(video);
+      throw new Error('kkinstagram unavailable');
+    },
     instagramProviders: createInstagramProviders({ ...config, ytDlpPath: 'yt-dlp' },
       async (_executable, args) => {
         calls.push(args);
@@ -116,6 +121,9 @@ test('Instagram yt-dlp retries timed out requests over IPv4 without a proxy and 
     assert.equal(video.provider, 'yt-dlp');
     assert.equal(await readFile(video.path, 'utf8'), 'mock reel');
   });
+  assert.equal(streamed.length, 1);
+  assert.equal(streamed[0].url, 'https://kkinstagram.com/reel/DgVHOkco2o3/');
+  assert.equal(streamed[0].headers['user-agent'], 'TelegramBot (like TwitterBot)');
   assert.equal(calls.length, 2);
   assert.ok(!calls[0].includes('--force-ipv4'));
   assert.ok(calls[1].includes('--force-ipv4'));
@@ -124,7 +132,7 @@ test('Instagram yt-dlp retries timed out requests over IPv4 without a proxy and 
   await assert.rejects(
     downloads.withVideo('https://www.instagram.com/reel/DbQfFvRNx_z/', async () => {}),
     (error) => error.reason === 'temporary' &&
-      error.message.startsWith('yt-dlp: [Instagram] DbQfFvRNx_z:') &&
+      error.message.includes('yt-dlp: [Instagram] DbQfFvRNx_z:') &&
       !error.message.includes('yt-dlp: yt-dlp:'),
   );
   assert.equal(calls.length, 4);
