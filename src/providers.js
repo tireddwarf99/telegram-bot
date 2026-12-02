@@ -17,10 +17,10 @@ export function videoId(url) {
   return URL.parse(url)?.pathname.match(/\/(?:video|photo|v)\/(\d+)(?=\/|\.html$|$)/)?.[1] ?? null;
 }
 
-export async function resolveTikTok(url, signal) {
+export async function resolveTikTok(url, signal, request = getResponse) {
   if (!['vm.tiktok.com', 'vt.tiktok.com'].includes(new URL(url).hostname)) return url;
   try {
-    const { response, url: resolved } = await getResponse(url, {
+    const { response, url: resolved } = await request(url, {
       allowedHosts: tiktokHosts, headers: browserHeaders,
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     });
@@ -31,7 +31,7 @@ export async function resolveTikTok(url, signal) {
   }
 }
 
-async function getPage(url, signal, { form, referer, cookie, userAgent } = {}) {
+async function getPage(url, signal, { form, referer, cookie, userAgent } = {}, request = getResponse) {
   const headers = { ...browserHeaders, accept: '*/*' };
   if (userAgent) headers['user-agent'] = userAgent;
   if (referer) headers.referer = referer;
@@ -42,7 +42,7 @@ async function getPage(url, signal, { form, referer, cookie, userAgent } = {}) {
     headers['content-type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
     headers['content-length'] = Buffer.byteLength(body);
   }
-  const { response, url: finalUrl } = await getResponse(url, {
+  const { response, url: finalUrl } = await request(url, {
     method: form ? 'POST' : 'GET', headers, body, signal,
   });
   if (response.statusCode !== 200) {
@@ -56,10 +56,10 @@ async function getPage(url, signal, { form, referer, cookie, userAgent } = {}) {
   };
 }
 
-async function tikwm(url, signal) {
+async function tikwm(url, signal, loadPage) {
   const endpoint = new URL('https://www.tikwm.com/api/');
   endpoint.search = new URLSearchParams({ url, hd: '1' });
-  const page = await getPage(endpoint, signal);
+  const page = await loadPage(endpoint, signal);
   const { code, data } = JSON.parse(page.text);
   if (code === 0 && Array.isArray(data?.images) && data.images.length) {
     return [{ images: data.images, baseUrl: page.url }];
@@ -78,10 +78,10 @@ async function tikwm(url, signal) {
   ].filter(Boolean).map((video) => ({ ...video, baseUrl: page.url }));
 }
 
-async function tiklydown(url, signal) {
+async function tiklydown(url, signal, loadPage) {
   const endpoint = new URL('https://api.tiklydown.eu.org/api/download');
   endpoint.searchParams.set('url', url);
-  const page = await getPage(endpoint, signal);
+  const page = await loadPage(endpoint, signal);
   const data = JSON.parse(page.text);
   return [{
     id: data.id == null ? null : String(data.id), title: data.title, author: data.author?.nickname,
@@ -143,12 +143,12 @@ function titleOf(html, pattern) {
   return html.match(pattern)?.[1]?.trim();
 }
 
-async function musicaldown(url, signal) {
-  const home = await getPage(`${musicalDown}/en`, signal);
+async function musicaldown(url, signal, loadPage) {
+  const home = await loadPage(`${musicalDown}/en`, signal);
   const token = formToken(home.text, 'token');
   const form = { link: url, locale: 'en' };
   if (token) form.token = token;
-  const page = await getPage(`${musicalDown}/download`, signal, { form, referer: home.url.href, cookie: home.cookie });
+  const page = await loadPage(`${musicalDown}/download`, signal, { form, referer: home.url.href, cookie: home.cookie });
   const links = anchors(page.text);
   const hd = links.find(({ label }) => /\bHD\b/i.test(label));
   const sd = links.find(({ label }) => /^Download(?:\s+Video)?(?:\s+\[No\s*Watermark\])?$/i.test(label));
@@ -159,11 +159,11 @@ async function musicaldown(url, signal) {
   ].filter(Boolean).map((video) => ({ ...video, baseUrl: page.url }));
 }
 
-async function snaptik(url, signal) {
-  const home = await getPage(`${snapTik}/en`, signal);
+async function snaptik(url, signal, loadPage) {
+  const home = await loadPage(`${snapTik}/en`, signal);
   const token = formToken(home.text, 'token');
   if (!token) throw new Error('SnapTik form token unavailable');
-  const page = await getPage(`${snapTik}/abc`, signal, {
+  const page = await loadPage(`${snapTik}/abc`, signal, {
     form: { url, lang: 'en', token }, referer: home.url.href, cookie: home.cookie,
   });
   return [{
@@ -173,11 +173,11 @@ async function snaptik(url, signal) {
   }];
 }
 
-async function ssstik(url, signal) {
-  const home = await getPage(`${sssTik}/en`, signal);
+async function ssstik(url, signal, loadPage) {
+  const home = await loadPage(`${sssTik}/en`, signal);
   const token = formToken(home.text, 'tt');
   if (!token) throw new Error('SSSTik form token unavailable');
-  const page = await getPage(`${sssTik}/abc?url=dl`, signal, {
+  const page = await loadPage(`${sssTik}/abc?url=dl`, signal, {
     form: { id: url, locale: 'en', tt: token }, referer: home.url.href, cookie: home.cookie,
   });
   const links = anchors(page.text);
@@ -190,8 +190,8 @@ async function ssstik(url, signal) {
   ].filter(Boolean).map((video) => ({ ...video, baseUrl: page.url }));
 }
 
-async function dlpanda(url, signal) {
-  const page = await getPage('https://dlpanda.com/wp-json/aio-dl/video-data/', signal, { form: { url } });
+async function dlpanda(url, signal, loadPage) {
+  const page = await loadPage('https://dlpanda.com/wp-json/aio-dl/video-data/', signal, { form: { url } });
   const body = page.text.replaceAll('\\/', '/');
   return [{
     url: body.match(/"url"\s*:\s*"(https:[^"]+\.mp4[^"]*)"/i)?.[1],
@@ -289,17 +289,20 @@ function nativeProvider(config, extractors, execute = runFile) {
   }]];
 }
 
-export function createProviders(config, execute) {
-  return [
+export function createProviders(config, execute, request = getResponse) {
+  const loadPage = (url, signal, options) => getPage(url, signal, options, request);
+  const providers = [
     ['tikwm', tikwm], ['fxTikTok', fxTikTokPhotos], ['tiklydown', tiklydown], ['musicaldown', musicaldown], ['snaptik', snaptik],
-    ['ssstik', ssstik], ['dlpanda', dlpanda], nativeProvider(config, 'TikTok,vm.tiktok', execute),
-  ];
+    ['ssstik', ssstik], ['dlpanda', dlpanda],
+  ].map(([name, provider]) => [name, (url, signal) => provider(url, signal, loadPage)]);
+  providers.push(nativeProvider(config, 'TikTok,vm.tiktok', execute));
+  return providers;
 }
 
-export function createInstagramProviders(config, execute) {
+export function createInstagramProviders(config, execute, request = getResponse) {
   const providers = [];
   if (config.rapidApiKey) {
-    providers.push(['instagram-looter2', (url, signal) => instagramLooter(url, config.rapidApiKey, signal)]);
+    providers.push(['instagram-looter2', (url, signal) => instagramLooter(url, config.rapidApiKey, signal, request)]);
   }
   providers.push(['kkinstagram', kkInstagram], nativeProvider(config, 'Instagram,InstagramIOS', execute));
   return providers;

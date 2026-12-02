@@ -25,12 +25,15 @@ You can send links from different platforms in one message. The bot deletes the 
 3. Set `BOT_TOKEN` and save the file. To enable admin commands, set `ADMIN_IDS` to a comma-separated list of numeric Telegram user IDs. Then start the bot.
 
    ```powershell
+   npm.cmd ci
    npm.cmd start
    ```
 
 4. For group chats, add the bot as an administrator with the **Delete messages** permission so it can remove members' original messages. In a private chat, send the bot a link.
 
 For Instagram, you can set `RAPID_API_KEY` to a RapidAPI key with access to **Instagram Looter2**. The bot uses `yt-dlp` as a fallback for TikTok and Instagram and uses it directly for Instagram if you omit the key.
+
+Set `YTDLP_PROXY` to an HTTP(S) or SOCKS URL, such as `socks4://proxy.example:1080`, to use it for provider requests and media downloads, including `yt-dlp`. Leave it blank for direct connections. Telegram API traffic uses a direct connection.
 
 For Shorts, install the latest official `yt-dlp.exe` or install `yt-dlp[default]` with pip. Add the executable to `PATH` or set `YTDLP_PATH` to its location. The bot passes `--js-runtimes node` and uses FFmpeg from `PATH` to merge separate video and audio tracks. Shorts do not require an API key. [Set up yt-dlp for YouTube](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
 
@@ -59,6 +62,6 @@ Keep `.env`, SQLite databases, logs, and temporary files local. Git ignores thes
 - `MAX_CONCURRENT_DOWNLOADS=0` disables the local concurrency limit. `PROVIDER_TIMEOUT` and `CACHE_TTL_SECONDS` are measured in seconds. Set `CACHE_TTL_SECONDS=0` to disable the cache.
 - Everyone can use `/start`, `/help`, `/about`, and `/stats`. Administrators can also use `/broadcast <text>`, `/adminstats`, `/clearcache`, `/logs`, `/ban <user_id>`, `/unban <user_id>`, and `/restart`.
 
-Run `npm.cmd test` on Windows. On Linux and macOS, use `npm start` and `npm test`. The tests use SQLite and mock the Telegram API and download providers.
+Run `npm.cmd test` on Windows. On Linux and macOS, install dependencies with `npm ci`, then use `npm start` or `npm test`. The tests use SQLite and mock the Telegram API and download providers.
 
 The TikTok provider chain is based on [cappiavi/tiktok-downloader](https://github.com/cappiavi/tiktok-downloader). The Instagram Looter2 integration and error messages come from the previous version of this bot.

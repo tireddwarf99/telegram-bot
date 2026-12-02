@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,6 +14,7 @@ import { createBot } from '../src/bot.js';
 import { loadConfig } from '../src/config.js';
 import { Database } from '../src/database.js';
 import { createDownloads, findLinks } from '../src/downloads.js';
+import { createMediaRequest } from '../src/http.js';
 import { instagramLooter } from '../src/instagram.js';
 import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
 import { createInstagramProviders, createProviders, createYouTubeProviders, fxTikTokPhotos } from '../src/providers.js';
@@ -38,6 +41,64 @@ async function fixture(t) {
   await mkdir(config.tempDir);
   return { dir, config };
 }
+
+test('media HTTPS requests tunnel through HTTP CONNECT and SOCKS4', async (t) => {
+  const target = 'https://example.com/file.mp4';
+  const signal = AbortSignal.timeout(5000);
+  const resolvePublic = async (hostname) => {
+    assert.equal(hostname, 'example.com');
+    return [{ address: '93.184.216.34', family: 4 }];
+  };
+
+  const openProxy = async (onData) => {
+    const data = deferred();
+    const server = createServer((socket) => socket.once('data', (chunk) => {
+      data.resolve(chunk);
+      onData(socket);
+    }));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    return { port: server.address().port, data: data.promise };
+  };
+
+  const http = await openProxy((socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n'));
+  const viaHttp = createMediaRequest('http://127.0.0.1:' + http.port, { resolvePublic });
+  const { response } = await viaHttp(target, { signal });
+  assert.equal(response.statusCode, 502);
+  response.resume();
+  assert.match((await http.data).toString(), /^CONNECT 93\.184\.216\.34:443 HTTP\/1\.1\r\n/);
+
+  const socks = await openProxy((socket) => socket.end(Buffer.from([0, 91, 0, 0, 0, 0, 0, 0])));
+  const viaSocks = createMediaRequest('socks4://127.0.0.1:' + socks.port, { resolvePublic });
+  await assert.rejects(viaSocks(target, { signal }), /rejected/i);
+  assert.deepEqual((await socks.data).subarray(0, 8), Buffer.from([4, 1, 1, 187, 93, 184, 216, 34]));
+});
+
+test('the download transport is shared by the provider request and the media file', async (t) => {
+  const { config } = await fixture(t);
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const signal = new AbortController().signal;
+  const calls = [];
+  const request = async (value) => {
+    const url = new URL(value);
+    calls.push(url);
+    const fromTikwm = url.hostname === 'www.tikwm.com';
+    const response = Readable.from([Buffer.from(fromTikwm
+      ? JSON.stringify({ code: 0, data: { play: media } }) : 'video file')]);
+    response.statusCode = 200;
+    response.headers = { 'content-type': fromTikwm ? 'application/json' : 'video/mp4' };
+    return { response, url };
+  };
+  const downloads = createDownloads({ config, db, log, signal, request });
+  await downloads.withVideo(post, async ({ path, provider }) => {
+    assert.equal(provider, 'tikwm');
+    assert.equal(await readFile(path, 'utf8'), 'video file');
+  });
+  assert.deepEqual(calls.map((url) => url.hostname), ['www.tikwm.com', new URL(media).hostname]);
+  assert.equal(calls[0].searchParams.get('url'), post);
+});
 
 test('yt-dlp receives the configured proxy and retries an incomplete TikTok response once', async (t) => {
   const { config } = await fixture(t);

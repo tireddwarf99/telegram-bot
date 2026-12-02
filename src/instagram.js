@@ -21,11 +21,11 @@ function canonicalReel(url) {
   return id ? `https://www.instagram.com/reel/${id.slice('instagram:'.length)}/` : null;
 }
 
-export async function resolveInstagram(url, signal) {
+export async function resolveInstagram(url, signal, request = getResponse) {
   const direct = canonicalReel(url);
   if (direct) return direct;
   try {
-    const { response, url: resolved } = await getResponse(url, {
+    const { response, url: resolved } = await request(url, {
       allowedHosts: instagramHosts, headers: browserHeaders,
       signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     });

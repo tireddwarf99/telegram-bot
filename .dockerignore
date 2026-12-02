@@ -1,7 +1,8 @@
-# The Dockerfile only copies the package manifest and application source.
+# The Dockerfile copies the package manifest, lockfile, and application source.
 **
 !Dockerfile
 !package.json
+!package-lock.json
 !src/
 !src/**
 

@@ -11,7 +11,8 @@ RUN apt-get update \
 
 WORKDIR /app
 RUN mkdir -p /app/data && chown node:node /app/data
-COPY --chown=node:node package.json ./
+COPY --chown=node:node package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
 COPY --chown=node:node src/ ./src/
 USER node
 

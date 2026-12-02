@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { telegramUploadLimit } from './config.js';
-import { browserHeaders, getResponse, httpsUrl, tiktokHosts } from './http.js';
+import { browserHeaders, createMediaRequest, httpsUrl, tiktokHosts } from './http.js';
 import { instagramId, isInstagramReel, resolveInstagram } from './instagram.js';
 import { DownloadError, isTransient, remoteError } from './media-errors.js';
 import {
@@ -50,8 +50,8 @@ export function findLinks(message) {
   }).filter(Boolean))];
 }
 
-async function streamVideo(video, path, signal) {
-  const result = await streamMedia(video, path, signal, {
+async function streamVideo(video, path, signal, request) {
+  const result = await streamMedia(video, path, signal, request, {
     kind: 'video',
     limit: telegramUploadLimit,
     accepts: (type) => !/^(?:text\/|image\/|audio\/|application\/(?:json|(?:vnd\.apple\.)?mpegurl))/i.test(type),
@@ -60,9 +60,9 @@ async function streamVideo(video, path, signal) {
   return result.size;
 }
 
-async function downloadPhoto(url, path, signal) {
+async function downloadPhoto(url, path, signal, request) {
   const { contentType } = await streamMedia({ url, headers: { accept: 'image/jpeg,image/png,image/webp' } },
-    path, signal, {
+    path, signal, request, {
       kind: 'photo',
       limit: photoUploadLimit,
       accepts: (type) => photoExtensions.has(type),
@@ -71,8 +71,8 @@ async function downloadPhoto(url, path, signal) {
   return { contentType, filename: `tiktok.${photoExtensions.get(contentType)}` };
 }
 
-async function streamMedia(media, path, signal, { kind, limit, accepts, limitError }) {
-  const { response } = await getResponse(media.url, {
+async function streamMedia(media, path, signal, request, { kind, limit, accepts, limitError }) {
+  const { response } = await request(media.url, {
     headers: { ...browserHeaders, referer: 'https://www.tiktok.com/', ...media.headers },
     signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
   });
@@ -122,7 +122,8 @@ function createLimiter(max) {
 
 export function createDownloads({
   config, db, log, signal,
-  providers = createProviders(config), instagramProviders = createInstagramProviders(config),
+  request = createMediaRequest(config.ytDlpProxy),
+  providers = createProviders(config, undefined, request), instagramProviders = createInstagramProviders(config, undefined, request),
   youtubeProviders = createYouTubeProviders(config),
   stream = streamVideo, streamPhoto = downloadPhoto, resolve = resolveTikTok, resolveReel = resolveInstagram,
 }) {
@@ -150,7 +151,7 @@ export function createDownloads({
         signal.throwIfAborted();
         const photo = { path: join(config.tempDir, `photo-${randomUUID()}.img`) };
         photos.push(photo);
-        Object.assign(photo, await streamPhoto(url, photo.path, signal));
+        Object.assign(photo, await streamPhoto(url, photo.path, signal, request));
       }
       return { id, provider, photos };
     } catch (error) {
@@ -167,7 +168,7 @@ export function createDownloads({
       video = normalizeVideo(metadata, provider, id);
       video.id ??= cacheKey;
       if (metadata.oversized) throw new TooLarge('Video exceeds the Telegram upload limit');
-      const size = candidate.download ? (await stat(path)).size : await stream(video, path, signal);
+      const size = candidate.download ? (await stat(path)).size : await stream(video, path, signal, request);
       if (size === 0) throw new Error('Downloaded video is empty');
       if (size > telegramUploadLimit) throw new TooLarge('Video exceeds the Telegram upload limit');
       return { ...video, path, size };
@@ -184,7 +185,7 @@ export function createDownloads({
     const platform = linkPlatform(url);
     const canonical = platform === 'youtube'
       ? `https://www.youtube.com/shorts/${shortId(url)}`
-      : await (platform === 'instagram' ? resolveReel : resolve)(source, signal);
+      : await (platform === 'instagram' ? resolveReel : resolve)(source, signal, request);
     const id = linkId(new URL(canonical), platform);
     const cacheKey = id ?? `link:${url.hostname}${url.pathname}`;
     const cached = db.getCache(cacheKey, config.cacheTtl, id ? null : source);
