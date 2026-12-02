@@ -17,7 +17,7 @@ import { createDownloads, findLinks } from '../src/downloads.js';
 import { createMediaRequest } from '../src/http.js';
 import { instagramLooter } from '../src/instagram.js';
 import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
-import { createInstagramProviders, createProviders, createYouTubeProviders, fxTikTokPhotos } from '../src/providers.js';
+import { createInstagramProviders, createProviders, createYouTubeProviders, fxTikTokMedia } from '../src/providers.js';
 import { createTelegram } from '../src/telegram.js';
 
 const log = { debug() {}, info() {}, warn() {}, error() {}, tail: () => 'provider <response>' };
@@ -519,11 +519,39 @@ test('Instagram Looter2 sends the key only to its API host and classifies the re
   assert.equal(mediaErrorText({ code: 413 }, 'youtube'), mediaMessages.tooLarge);
 });
 
+test('fxTikTok downloads a normal video when TikWM refuses the request', async (t) => {
+  const { config } = await fixture(t);
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const signal = new AbortController().signal;
+  const calls = [];
+  const request = async (value) => {
+    const url = new URL(value);
+    calls.push(url.hostname);
+    const tiktok = url.hostname === 'www.tikwm.com';
+    const fx = url.hostname === 'tnktok.com';
+    const body = fx
+      ? '<meta property="og:image" content="https://example.com/thumbnail.jpg">' +
+        '<meta content="' + media + '" name="og:video">'
+      : 'video file';
+    const response = Readable.from([Buffer.from(body)]);
+    response.statusCode = tiktok ? 403 : 200;
+    response.headers = { 'content-type': fx ? 'text/html' : 'video/mp4' };
+    return { response, url };
+  };
+  const downloads = createDownloads({ config, db, log, signal, request });
+  await downloads.withVideo(post, async ({ path, provider }) => {
+    assert.equal(provider, 'fxTikTok');
+    assert.equal(await readFile(path, 'utf8'), 'video file');
+  });
+  assert.deepEqual(calls, ['www.tikwm.com', 'tnktok.com', new URL(media).hostname]);
+});
+
 test('fxTikTok collects all carousel pages until the last page repeats', async () => {
   const signal = new AbortController().signal;
   const images = Array.from({ length: 12 }, (_, index) => 'https://offload.tnktok.com/image/' + index);
   const pages = [];
-  const result = await fxTikTokPhotos('https://www.tiktok.com/@example/photo/456', signal, async (url) => {
+  const result = await fxTikTokMedia('https://www.tiktok.com/@example/photo/456', signal, async (url) => {
     const page = Number(url.searchParams.get('page') ?? 1);
     pages.push(page);
     const offset = (Math.min(page, 3) - 1) * 4;

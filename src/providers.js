@@ -105,12 +105,12 @@ function formToken(html, name) {
   }
 }
 
-export async function fxTikTokPhotos(source, signal, loadPage = getPage) {
+export async function fxTikTokMedia(source, signal, loadPage = getPage) {
   const url = new URL(source);
-  const photo = url.pathname.match(/^\/@[^/]+\/photo\/\d+(?=\/?$)/)?.[0];
+  const post = url.pathname.match(/^\/@[^/]+\/(photo|video)\/\d+(?=\/?$)/);
   const short = ['vm.tiktok.com', 'vt.tiktok.com'].includes(url.hostname) &&
     url.pathname.match(/^\/[A-Za-z0-9_-]+\/?$/)?.[0];
-  const path = photo || short;
+  const path = post?.[0] || short;
   if (!path) return [];
 
   let endpoint = new URL(path, 'https://tnktok.com');
@@ -120,12 +120,19 @@ export async function fxTikTokPhotos(source, signal, loadPage = getPage) {
     if (index > 1) endpoint.searchParams.set('page', index);
     const page = await loadPage(endpoint, signal, { userAgent: 'TelegramBot (like TwitterBot)' });
     if (page.url.hostname !== 'tnktok.com') return [];
-    const tags = Array.from(page.text.matchAll(/<meta\b[^>]*>/gi), ([tag]) => htmlAttributes(tag));
-    if (tags.some(({ property }) => /^og:video(?::|$)/i.test(property ?? ''))) return [];
+    const tags = Array.from(page.text.matchAll(/<meta\b[^>]*>/gi), ([tag]) => {
+      const { property, name, content } = htmlAttributes(tag);
+      return { key: (property ?? name)?.toLowerCase(), content };
+    });
+    if (index === 1) {
+      const video = tags.find(({ key, content }) => (key === 'og:video' || key === 'og:video:secure_url') && content);
+      if (video && post?.[1] !== 'photo') return [{ url: video.content, baseUrl: page.url }];
+      if (post?.[1] === 'video' || tags.some(({ key }) => /^og:video(?::|$)/.test(key ?? ''))) return [];
+    }
 
     const previousSize = images.size;
-    for (const { property, content } of tags) {
-      if (property === 'og:image' && content) images.add(httpsUrl(content, page.url).href);
+    for (const { key, content } of tags) {
+      if (key === 'og:image' && content) images.add(httpsUrl(content, page.url).href);
     }
     // fxTikTok repeats the last page when asked for a page beyond the end.
     if (images.size === previousSize) break;
@@ -292,7 +299,7 @@ function nativeProvider(config, extractors, execute = runFile) {
 export function createProviders(config, execute, request = getResponse) {
   const loadPage = (url, signal, options) => getPage(url, signal, options, request);
   const providers = [
-    ['tikwm', tikwm], ['fxTikTok', fxTikTokPhotos], ['tiklydown', tiklydown], ['musicaldown', musicaldown], ['snaptik', snaptik],
+    ['tikwm', tikwm], ['fxTikTok', fxTikTokMedia], ['tiklydown', tiklydown], ['musicaldown', musicaldown], ['snaptik', snaptik],
     ['ssstik', ssstik], ['dlpanda', dlpanda],
   ].map(([name, provider]) => [name, (url, signal) => provider(url, signal, loadPage)]);
   providers.push(nativeProvider(config, 'TikTok,vm.tiktok', execute));
