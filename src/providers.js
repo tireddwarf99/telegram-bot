@@ -115,7 +115,7 @@ export async function fxTikTokMedia(source, signal, loadPage = getPage) {
 
   let endpoint = new URL(path, 'https://tnktok.com');
   const images = new Set();
-  for (let index = 1; ; index++) {
+  for (let index = 1; index <= 35 && images.size < 35; index++) {
     signal.throwIfAborted();
     if (index > 1) endpoint.searchParams.set('page', index);
     const page = await loadPage(endpoint, signal, { userAgent: 'TelegramBot (like TwitterBot)' });
@@ -132,6 +132,7 @@ export async function fxTikTokMedia(source, signal, loadPage = getPage) {
 
     const previousSize = images.size;
     for (const { key, content } of tags) {
+      if (images.size >= 35) break;
       if (key === 'og:image' && content) images.add(httpsUrl(content, page.url).href);
     }
     // fxTikTok repeats the last page when asked for a page beyond the end.
@@ -199,12 +200,11 @@ async function ssstik(url, signal, loadPage) {
 
 async function dlpanda(url, signal, loadPage) {
   const page = await loadPage('https://dlpanda.com/wp-json/aio-dl/video-data/', signal, { form: { url } });
-  const body = page.text.replaceAll('\\/', '/');
-  return [{
-    url: body.match(/"url"\s*:\s*"(https:[^"]+\.mp4[^"]*)"/i)?.[1],
-    title: titleOf(body, /"title"\s*:\s*"([^"]*)"/),
-    baseUrl: page.url,
-  }];
+  const body = JSON.parse(page.text);
+  const items = Array.isArray(body?.medias) ? body.medias : [body];
+  return items.filter(item => typeof item?.url === 'string' &&
+    (/\.mp4(?:$|[?#])/i.test(item.url) || item.extension === 'mp4'))
+    .map(item => ({ url: item.url, title: body.title, baseUrl: page.url }));
 }
 
 async function ytDlp(config, extractors, url, destination, signal, execute, extraArgs = []) {

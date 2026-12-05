@@ -472,7 +472,7 @@ test('group videos are standalone with the sender caption and only replace succe
 
   const privateStart = calls.length;
   await bot.handle({ message: {
-    ...message(`${post} ${reel}`, 88, 108), chat: { id: 88, type: 'private' }, is_topic_message: false,
+    ...message(`${post} ${reel}`, 89, 108), chat: { id: 89, type: 'private' }, is_topic_message: false,
   } });
   const privateUploads = calls.slice(privateStart).filter(({ method }) => ['sendVideo', 'sendDocument'].includes(method));
   assert.deepEqual(privateUploads.map(({ method }) => method).sort(), ['sendDocument', 'sendVideo']);

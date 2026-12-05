@@ -40,14 +40,17 @@ export function findLinks(message) {
     ...text.matchAll(/https?:\/\/[^\s<>"']+/gi),
   ].map(([url]) => url.replace(/[).,!?;\]}]+$/, ''));
   candidates.push(...entities.filter(({ type }) => type === 'text_link').map(({ url }) => url));
-  return [...new Set(candidates.map((value) => {
+  const unique = new Map();
+  for (const value of candidates) {
     const url = URL.parse(value ?? '');
     if (!url || !['http:', 'https:'].includes(url.protocol) ||
-        url.username || url.password || url.port || !linkPlatform(url)) return null;
+        url.username || url.password || url.port || !linkPlatform(url)) continue;
     url.protocol = 'https:';
     url.hash = '';
-    return url.href;
-  }).filter(Boolean))];
+    const key = linkId(url, linkPlatform(url)) ?? url.href;
+    if (!unique.has(key)) unique.set(key, url.href);
+  }
+  return [...unique.values()];
 }
 
 async function streamVideo(video, path, signal, request) {
@@ -103,14 +106,27 @@ async function streamMedia(media, path, signal, request, { kind, limit, accepts,
   return { size, contentType };
 }
 
-function createLimiter(max) {
+export function createLimiter(max, signal) {
   let active = 0;
   const waiting = [];
   return async (action) => {
+    signal.throwIfAborted();
     if (!max) return action();
-    if (active === max) await new Promise((resolve) => waiting.push(resolve));
+    if (active === max) await new Promise((resolve, reject) => {
+      const wake = () => {
+        signal.removeEventListener('abort', abort);
+        resolve();
+      };
+      const abort = () => {
+        waiting.splice(waiting.indexOf(wake), 1);
+        reject(signal.reason);
+      };
+      waiting.push(wake);
+      signal.addEventListener('abort', abort, { once: true });
+    });
     else active++;
     try {
+      signal.throwIfAborted();
       return await action();
     } finally {
       const next = waiting.shift();
@@ -128,7 +144,7 @@ export function createDownloads({
   stream = streamVideo, streamPhoto = downloadPhoto, resolve = resolveTikTok, resolveReel = resolveInstagram,
 }) {
   const inflight = new Map();
-  const limited = createLimiter(config.maxDownloads);
+  const limited = createLimiter(config.maxDownloads, signal);
 
   async function discard(path, recursive = false) {
     if (!path) return;
@@ -144,7 +160,7 @@ export function createDownloads({
   }
 
   async function materializePhotos(candidate, provider, id) {
-    const urls = candidate.images.map((url) => httpsUrl(url, candidate.baseUrl).href);
+    const urls = candidate.images.slice(0, 35).map((url) => httpsUrl(url, candidate.baseUrl).href);
     const photos = [];
     try {
       for (const url of urls) {

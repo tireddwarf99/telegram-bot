@@ -65,3 +65,9 @@ Keep `.env`, SQLite databases, logs, and temporary files local. Git ignores thes
 Run `npm.cmd test` on Windows. On Linux and macOS, install dependencies with `npm ci`, then use `npm start` or `npm test`. The tests use SQLite and mock the Telegram API and download providers.
 
 The TikTok provider chain is based on [cappiavi/tiktok-downloader](https://github.com/cappiavi/tiktok-downloader). The Instagram Looter2 integration and error messages come from the previous version of this bot.
+
+### Traffic and retention
+
+A message may contain five distinct media links. Non-admin senders have a quota of ten links per one-minute window. If a message exceeds either limit, it stays in the chat and the bot explains the limit. At 64 active updates, the webhook asks Telegram to retry and polling waits for capacity. Photo posts are limited to 35 images.
+
+Set `BOT_PROFILE=neutral` for a neutral English interface, or keep `original` for the existing voice. `WEBHOOK_MAX_CONNECTIONS` accepts 1–100 (default 1 with a single download slot, otherwise 40). Expired cache entries and download history older than `DOWNLOAD_HISTORY_DAYS` (default 90) are removed at startup and every 15 minutes. Lifetime counters are retained.
