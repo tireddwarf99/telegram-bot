@@ -33,7 +33,7 @@ export async function startWebhook({ port, secret, ready, accept, log }) {
       }
       if (!Number.isSafeInteger(update?.update_id) || update.update_id < 0) return reply(400);
       try {
-        accept(update);
+        if (accept(update) === false) return reply(503);
       } catch (error) {
         log.error(`Could not accept Telegram update: ${error.message}`);
         return reply(503);
@@ -54,7 +54,10 @@ export async function poll(telegram, accept, signal, log) {
       const updates = await telegram.call('getUpdates', { offset, timeout: 25, allowed_updates: allowedUpdates }, { signal });
       for (const update of updates) {
         if (signal.aborted) return;
-        accept(update);
+        if (accept(update) === false) {
+          await delay(250, undefined, { signal });
+          break;
+        }
         offset = Math.max(offset, update.update_id + 1);
       }
       backoff = 1000;
@@ -84,8 +87,11 @@ export async function runBot(config, log, quit, seen) {
 
   try {
     if (quit.aborted) return false;
-    const sweep = () => downloads.sweep().catch((error) => log.warn(`Temporary file sweep failed: ${error.message}`));
-    await downloads.sweep();
+    const sweep = async () => {
+      db.prune(config.cacheTtl, config.historyDays);
+      await downloads.sweep();
+    };
+    await sweep();
     intake.signal.throwIfAborted();
     const me = await telegram.call('getMe', {}, { signal: intake.signal });
     const bot = createBot({
@@ -97,6 +103,7 @@ export async function runBot(config, log, quit, seen) {
     });
     const accept = (update) => {
       if (seen.has(update.update_id)) return;
+      if (jobs.size >= 64) return false;
       seen.add(update.update_id);
       if (seen.size > 2048) seen.delete(seen.values().next().value);
       const task = Promise.resolve().then(() => bot.handle(update))
@@ -105,7 +112,7 @@ export async function runBot(config, log, quit, seen) {
         }).finally(() => jobs.delete(task));
       jobs.add(task);
     };
-    sweepTimer = setInterval(sweep, 900_000);
+    sweepTimer = setInterval(() => sweep().catch(error => log.warn(`Sweep failed: ${error.message}`)), 900_000);
     sweepTimer.unref();
 
     if (config.mode === 'webhook') {
@@ -114,7 +121,7 @@ export async function runBot(config, log, quit, seen) {
       });
       await telegram.call('setWebhook', {
         url: config.webhookUrl, secret_token: config.webhookSecret,
-        allowed_updates: allowedUpdates, drop_pending_updates: false, max_connections: 1,
+        allowed_updates: allowedUpdates, drop_pending_updates: false, max_connections: config.webhookMaxConnections,
       }, { signal: intake.signal });
       ready = true;
       log.info(`@${me.username} listening for webhooks on port ${config.port}`);

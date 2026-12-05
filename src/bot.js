@@ -3,24 +3,8 @@ import { findLinks, linkPlatform } from './downloads.js';
 import { mediaErrorText, mediaMessages } from './media-errors.js';
 import { isInvalidFile, TelegramError } from './telegram.js';
 
-const welcome = 'кидай сюда тиктоки, шортсы и рилсы, остальное нахуй не надо';
-const help = [
-  '❓ <b>How to download a video</b>',
-  'Paste a TikTok, Instagram Reel or YouTube Short link. You can send several links in one message.',
-  '/start — menu\n/help — instructions\n/about — about the bot\n/stats — download statistics',
-].join('\n\n');
-const about = 'ℹ️ <b>About</b>\n\nA Node.js bot that downloads public TikTok videos, Instagram Reels and YouTube Shorts.';
-const button = (text, data) => ({ text, callback_data: `menu:${data}` });
-const menu = { inline_keyboard: [
-  [button('⬇️ Download video', 'download'), button('❓ Help', 'help')],
-  [button('ℹ️ About', 'about'), button('📊 Statistics', 'stats')],
-] };
-const back = { inline_keyboard: [[button('⬅️ Back to menu', 'main')]] };
+import { welcome, neutralWelcome, neutralMedia, help, about, menu, back, menuPages, notices, formatStats } from './messages.js';
 const adminCommands = new Set(['adminstats', 'broadcast', 'clearcache', 'logs', 'ban', 'unban', 'restart']);
-const menuPages = new Map([
-  ['main', welcome], ['help', help], ['about', about],
-  ['download', '⬇️ Paste a TikTok, Instagram Reel or YouTube Short link into the chat to download it.'],
-]);
 
 function escapeHtml(value) {
   return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -39,20 +23,26 @@ function senderCaption(message) {
   return caption ? { caption, caption_entities: [{ type: 'code', offset: 0, length: caption.length }] } : {};
 }
 
-function formatStats(db, admin = false) {
-  const stats = db.stats();
-  return [
-    admin ? '📊 <b>Admin statistics</b>\n' : '📊 <b>Statistics</b>\n',
-    `👤 Registered users: <b>${stats.registered_users}</b>`,
-    ...(admin ? [`🚫 Banned users: <b>${stats.banned_users}</b>`] : []),
-    `✅ Successful downloads: <b>${stats.total_downloads}</b>`,
-    `❌ Failed downloads: <b>${stats.total_failed}</b>`,
-    `⚡ Cache hits: <b>${stats.cache_hits}</b>`,
-  ].join('\n');
-}
-
 export function createBot({ telegram, botUser, db, downloads, config, log, signal, restart }) {
   const { call } = telegram;
+  const greeting = config.profile === 'neutral' ? neutralWelcome : welcome;
+  const errors = config.profile === 'neutral' ? neutralMedia : mediaMessages;
+  const rates = new Map();
+  let sweepAt = 0;
+  function allowLinks(id, count) {
+    if (count > 5) return false;
+    if (config.adminIds.has(id)) return true;
+    const now = Date.now();
+    if (now >= sweepAt) {
+      for (const [key, entry] of rates) if (entry.until <= now) rates.delete(key);
+      sweepAt = now + 60_000;
+    }
+    const entry = rates.get(id);
+    if (!entry || entry.until <= now) rates.set(id, { count, until: now + 60_000 });
+    else if (entry.count + count > 10) return false;
+    else entry.count += count;
+    return true;
+  }
   const chatActions = new Map();
 
   function target(message) {
@@ -139,6 +129,39 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
     }
   }
 
+  async function uploadVideo(message, platform, result) {
+    const kind = result.fileId
+      ? result.fileKind
+      : result.size > config.maxUploadBytes ? 'document' : 'video';
+    const params = { ...target(message), ...senderCaption(message) };
+    const upload = (field, fileId) => {
+      const method = field === 'video' ? 'sendVideo' : 'sendDocument';
+      const media = field === 'video' ? { ...params, supports_streaming: true } : params;
+      const filename = `${platform}.mp4`;
+      return fileId
+        ? call(method, { ...media, [field]: fileId })
+        : call(method, media, { file: { field, path: result.path, filename } });
+    };
+    if (result.fileId) {
+      await upload(kind, result.fileId);
+      return;
+    }
+
+    let sent;
+    try {
+      sent = await upload(kind);
+    } catch (error) {
+      if (kind !== 'video' || !(error instanceof TelegramError) || error.code !== 400 ||
+          !/video|media|file type/i.test(error.message.split(': ').slice(1).join(': '))) throw error;
+      sent = await upload('document');
+    }
+    if (result.id && config.cacheTtl) {
+      const sentKind = sent?.video ? 'video' : 'document';
+      const id = sent?.[sentKind]?.file_id;
+      if (id) await bestEffort(() => db.saveFile(result.id, id, sentKind));
+    }
+  }
+
   async function processLink(message, url) {
     const platform = linkPlatform(new URL(url));
     const userId = message.from.id;
@@ -152,49 +175,20 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
       }
       if (result.oversized) {
         const extra = platform !== 'youtube' && result.url.length <= 2048
-          ? { reply_markup: { inline_keyboard: [[{ text: '⬇️ Download video', url: result.url }]] } }
+          ? { reply_markup: { inline_keyboard: [[{ text: notices.download, url: result.url }]] } }
           : {};
-        await send(message, mediaMessages.tooLarge, extra);
+        await send(message, errors.tooLarge, extra);
         return false;
       }
 
-      const kind = result.fileId
-        ? result.fileKind
-        : result.size > config.maxUploadBytes ? 'document' : 'video';
-      const params = { ...target(message), ...senderCaption(message) };
-      const upload = (field, fileId) => {
-        const method = field === 'video' ? 'sendVideo' : 'sendDocument';
-        const media = field === 'video' ? { ...params, supports_streaming: true } : params;
-        const filename = `${platform}.mp4`;
-        return fileId
-          ? call(method, { ...media, [field]: fileId })
-          : call(method, media, { file: { field, path: result.path, filename } });
-      };
-      if (result.fileId) {
-        try {
-          await upload(kind, result.fileId);
-        } catch (error) {
-          if (isInvalidFile(error)) {
-            staleFileId = result.fileId;
-            db.forgetFile(result.id, staleFileId);
-          }
-          throw error;
-        }
-        return true;
-      }
-
-      let sent;
       try {
-        sent = await upload(kind);
+        await uploadVideo(message, platform, result);
       } catch (error) {
-        if (kind !== 'video' || !(error instanceof TelegramError) || error.code !== 400 ||
-            !/video|media|file type/i.test(error.message.split(': ').slice(1).join(': '))) throw error;
-        sent = await upload('document');
-      }
-      if (result.id && config.cacheTtl) {
-        const sentKind = sent?.video ? 'video' : 'document';
-        const id = sent?.[sentKind]?.file_id;
-        if (id) await bestEffort(() => db.saveFile(result.id, id, sentKind));
+        if (result.fileId && isInvalidFile(error)) {
+          staleFileId = result.fileId;
+          db.forgetFile(result.id, staleFileId);
+        }
+        throw error;
       }
       return true;
     };
@@ -211,7 +205,7 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
       if (signal.aborted) return false;
       log.warn(`${platform} processing failed: ${error.message}`);
       await bestEffort(() => db.record(userId, url, video, 'failed', trim(error.message, 2000)));
-      await send(message, mediaErrorText(error, platform));
+      await send(message, mediaErrorText(error, platform, errors));
       return false;
     }
 
@@ -220,11 +214,11 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
   }
 
   async function broadcast(message, text) {
-    if (!text) return send(message, 'Usage: /broadcast &lt;message text&gt;');
-    const notification = `📢 <b>Announcement</b>\n\n${escapeHtml(text)}`;
-    if (text.length > 4000) return send(message, 'The announcement is too long (maximum 4,000 characters).');
+    if (!text) return send(message, notices.broadcastUsage);
+    const notification = notices.announcement(escapeHtml(text));
+    if (text.length > 4000) return send(message, notices.tooLong);
     const users = db.userIds();
-    const status = await send(message, `📣 Broadcasting to ${users.length} users…`);
+    const status = await send(message, notices.broadcasting(users.length));
     let sent = 0;
     for (const chatId of users) {
       signal.throwIfAborted();
@@ -232,11 +226,13 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
         await call('sendMessage', { chat_id: chatId, text: notification, parse_mode: 'HTML' });
         sent++;
       } catch (error) {
+        if (error instanceof TelegramError && ((error.code === 403 && /blocked by the user|user is deactivated/i.test(error.message)) ||
+            (error.code === 400 && /chat not found/i.test(error.message)))) db.markUnreachable(chatId);
         log.debug(`Broadcast to ${chatId} failed: ${error.message}`);
       }
       await delay(50, undefined, { signal });
     }
-    await edit(status, `✅ Broadcast finished. Sent: ${sent}. Failed: ${users.length - sent}.`);
+    await edit(status, notices.finished(sent, users.length - sent));
   }
 
   async function admin(message, command, args) {
@@ -244,23 +240,23 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
     switch (command) {
       case 'adminstats': return send(message, formatStats(db, true));
       case 'broadcast': return broadcast(message, args);
-      case 'clearcache': return send(message, `🧹 Removed ${db.clearCache()} cache entries.`);
+      case 'clearcache': return send(message, notices.cleared(db.clearCache()));
       case 'logs': {
-        const tail = log.tail();
-        return send(message, tail ? `<pre>${escapeHtml(tail.slice(-3500))}</pre>` : 'No log entries yet.');
+        const tail = await log.tail();
+        return send(message, tail ? `<pre>${escapeHtml(tail.slice(-3500))}</pre>` : notices.noLogs);
       }
       case 'ban':
       case 'unban': {
         const id = Number(args);
         if (!/^\d+$/.test(args) || !Number.isSafeInteger(id) || id < 1) {
-          return send(message, `Usage: /${command} &lt;user_id&gt;`);
+          return send(message, notices.usage(command));
         }
         const banned = command === 'ban';
         db.setBanned(id, banned);
-        return send(message, banned ? `🚫 Banned user ${id}.` : `✅ Unbanned user ${id}.`);
+        return send(message, notices.banned(banned, id));
       }
       case 'restart':
-        await send(message, '♻️ Restarting the bot…');
+        await send(message, notices.restarting);
         log.info(`Restart requested by admin ${message.from.id}`);
         restart();
         break;
@@ -271,7 +267,7 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
     if (!query.message || !query.data?.startsWith('menu:')) return;
     await bestEffort(() => call('answerCallbackQuery', { callback_query_id: query.id }));
     const page = query.data.slice(5);
-    const text = page === 'stats' ? formatStats(db) : menuPages.get(page);
+    const text = page === 'stats' ? formatStats(db) : page === 'main' ? greeting : menuPages.get(page);
     if (text) await edit(query.message, text, { reply_markup: page === 'main' ? menu : back });
   }
 
@@ -290,7 +286,7 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
         const command = rawCommand.toLowerCase();
         if (adminCommands.has(command)) return admin(message, command, args.trim());
         switch (command) {
-          case 'start': return send(message, welcome, { reply_markup: menu });
+          case 'start': return send(message, greeting, { reply_markup: menu });
           case 'help': return send(message, help);
           case 'about': return send(message, about);
           case 'stats': return send(message, formatStats(db));
@@ -298,6 +294,7 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
       }
       const links = findLinks(message);
       if (!links.length) return;
+      if (!allowLinks(user.id, links.length)) return send(message, notices.limit);
       const results = await withUploadStatus(message, () => Promise.allSettled(links.map((link) => processLink(message, link))));
       for (const result of results) {
         if (result.status === 'rejected' && !signal.aborted) log.warn(result.reason.message);

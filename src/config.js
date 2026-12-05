@@ -60,7 +60,13 @@ export function loadConfig(env = process.env) {
     ? installedYtDlp
     : configuredYtDlp || 'yt-dlp';
 
+  const maxDownloads = integer(env, 'MAX_CONCURRENT_DOWNLOADS', hostedUrl ? 1 : 0, 0, 1000);
+  const profile = env.BOT_PROFILE?.trim() || 'original';
+  if (!['original', 'neutral'].includes(profile)) throw new Error('BOT_PROFILE must be original or neutral.');
   return {
+    profile,
+    webhookMaxConnections: integer(env, 'WEBHOOK_MAX_CONNECTIONS', maxDownloads === 1 ? 1 : 40, 1, 100),
+    historyDays: integer(env, 'DOWNLOAD_HISTORY_DAYS', 90, 1, 3650),
     token,
     mode,
     webhookSecret,
@@ -74,7 +80,7 @@ export function loadConfig(env = process.env) {
     providerTimeout: integer(env, 'PROVIDER_TIMEOUT', 25, 1, 300) * 1000,
     maxUploadBytes: integer(env, 'MAX_UPLOAD_BYTES', telegramUploadLimit, 1, telegramUploadLimit),
     cacheTtl: integer(env, 'CACHE_TTL_SECONDS', 86400, 0, 31_536_000),
-    maxDownloads: integer(env, 'MAX_CONCURRENT_DOWNLOADS', hostedUrl ? 1 : 0, 0, 1000),
+    maxDownloads,
     ytDlpPath,
     ytDlpProxy: env.YTDLP_PROXY?.trim(),
     rapidApiKey: env.RAPID_API_KEY?.trim(),

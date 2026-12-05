@@ -17,30 +17,22 @@ export function isTransient(error) {
 }
 
 // These chat messages come from the original Telegram Media Bot.
-export const mediaMessages = {
-  tooLarge: 'ДАУН ТЫ ЧТО ПОРНО КАЧАТЬ СОБРАЛСЯ???????? НАХУЯ ТАКОЕ БОЛЬШОЕ ВИДЕО ТЕБЕ, НЕ КИДАЙ МНЕ ТАКОЕ БОЛЬШЕ! ОНО БОЛЬШЕ 50 МБ, ЗАДУМАЙСЯ',
-  instagramUnsupported: 'пошёл на хуй',
-  instagramEmpty: 'ну и зачем ты это скинул????????? ТУТ НИХУЯ',
-  instagramFailure: 'Произошла ошибка: ты родился и высрал эту хуйню мне в чат',
-  noVideo: 'НОУ ВИДЕОС ДЛЯ ТЕБЯ',
-  tiktokTemporary: 'тикток с запасным загрузчиком легли нахуй, кинь ссылку через пару минут',
-  youtubeTemporary: 'ютуб лёг нахуй, кинь ссылку через пару минут',
-  failure: 'поломал теперь чини сам хуесос',
-};
+import { mediaMessages } from './messages.js';
+export { mediaMessages };
 
-export function mediaErrorText(error, platform) {
+export function mediaErrorText(error, platform, messages = mediaMessages) {
   if (error.code === 413 || error.reason === 'too_large' ||
-      /file (?:is )?too (?:big|large)|request entity too large/i.test(error.message)) return mediaMessages.tooLarge;
+      /file (?:is )?too (?:big|large)|request entity too large/i.test(error.message)) return messages.tooLarge;
   if (platform === 'instagram') {
-    if (error.reason === 'unsupported') return mediaMessages.instagramUnsupported;
-    if (error.reason === 'empty') return mediaMessages.instagramEmpty;
-    return mediaMessages.instagramFailure;
+    if (error.reason === 'unsupported') return messages.instagramUnsupported;
+    if (error.reason === 'empty') return messages.instagramEmpty;
+    return messages.instagramFailure;
   }
   if (error.reason === 'empty' || (platform === 'youtube' && error.reason === 'unsupported')) {
-    return mediaMessages.noVideo;
+    return messages.noVideo;
   }
   if (error.reason === 'temporary' || isTransient(error)) {
-    return platform === 'youtube' ? mediaMessages.youtubeTemporary : mediaMessages.tiktokTemporary;
+    return platform === 'youtube' ? messages.youtubeTemporary : messages.tiktokTemporary;
   }
-  return mediaMessages.failure;
+  return messages.failure;
 }
