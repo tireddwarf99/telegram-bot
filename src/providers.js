@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdtemp, rename, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { telegramUploadLimit } from './config.js';
@@ -309,7 +309,17 @@ function nativeProvider(config, extractors, execute = runFile, ffmpeg = true) {
         const directory = await mkdtemp(join(dirname(destination), 'shorts-'));
         const output = join(directory, 'video');
         try {
-          const video = await ytDlp(config, extractors, url, output, until, execute, extraArgs, ffmpeg);
+          const youtubeArgs = [...extraArgs];
+          if (config.ytDlpCookies || config.ytDlpCookiesPath) {
+            // Write a writable temp copy so read-only secret files (e.g. Render /etc/secrets) work with yt-dlp.
+            const cookiesFile = join(directory, 'cookies.txt');
+            const cookieBytes = config.ytDlpCookies
+              ? Buffer.from(config.ytDlpCookies, 'utf8')
+              : await readFile(config.ytDlpCookiesPath);
+            await writeFile(cookiesFile, cookieBytes, { mode: 0o600 });
+            youtubeArgs.push('--cookies', cookiesFile);
+          }
+          const video = await ytDlp(config, extractors, url, output, until, execute, youtubeArgs, ffmpeg);
           if (!video.oversized) {
             const produced = resolve(directory, video.filepath || `${output}.mp4`);
             const rel = relative(directory, produced);

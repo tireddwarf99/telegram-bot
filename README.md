@@ -33,7 +33,7 @@ You can send links from different platforms in one message. The bot deletes the 
 
 For Instagram, you can set `RAPID_API_KEY` to a RapidAPI key with access to **Instagram Looter2**. Without a key the bot tries `kkinstagram` and `yt-dlp`.
 
-For Shorts, install the latest official `yt-dlp.exe` or install `yt-dlp[default]` with pip. Add the executable to `PATH` or set `YTDLP_PATH` to its location. The bot passes `--js-runtimes node` and automatically uses FFmpeg from `PATH` when available (falling back to single-file progressive formats when FFmpeg is absent, such as on Render's free Node runtime). Shorts do not require an API key. [Set up yt-dlp for YouTube](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
+For Shorts, install the latest official `yt-dlp.exe` or install `yt-dlp[default]` with pip. Add the executable to `PATH` or set `YTDLP_PATH` to its location. The bot passes `--js-runtimes node` and automatically uses FFmpeg from `PATH` when available (falling back to single-file progressive formats when FFmpeg is absent, such as on Render's free Node runtime). On cloud hosts like Render where YouTube flags datacenter IPs, provide YouTube cookies from a spare account via Render Secret File (`/etc/secrets/cookies.txt`, detected automatically), `YTDLP_COOKIES_PATH`, or base64-encoded `YTDLP_COOKIES_B64`. Cookies are copied to a temporary writable file and sent only to YouTube. [Set up yt-dlp for YouTube](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
 
 ## Docker
 

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 export const telegramUploadLimit = 50_000_000;
 export const allowedUpdates = ['message', 'callback_query'];
 const installedYtDlp = fileURLToPath(new URL('../.runtime/yt-dlp', import.meta.url));
+const renderCookiesPath = '/etc/secrets/cookies.txt';
 
 function integer(env, name, defaultValue, min, max) {
   const value = env[name]?.trim() || String(defaultValue);
@@ -64,6 +65,19 @@ export function loadConfig(env = process.env) {
   const profile = env.BOT_PROFILE?.trim() || 'original';
   if (!['original', 'neutral'].includes(profile)) throw new Error('BOT_PROFILE must be original or neutral.');
 
+  const ytDlpCookiesB64 = env.YTDLP_COOKIES_B64?.replace(/\s+/g, '') || undefined;
+  let ytDlpCookies;
+  if (ytDlpCookiesB64) {
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(ytDlpCookiesB64) || ytDlpCookiesB64.length % 4 !== 0) {
+      throw new Error('YTDLP_COOKIES_B64 must be valid base64-encoded cookies.txt content.');
+    }
+    ytDlpCookies = Buffer.from(ytDlpCookiesB64, 'base64').toString('utf8');
+  }
+  const configuredCookiesPath = env.YTDLP_COOKIES_PATH?.trim();
+  const ytDlpCookiesPath = ytDlpCookies
+    ? undefined
+    : configuredCookiesPath || (hostedUrl && existsSync(renderCookiesPath) ? renderCookiesPath : undefined);
+
   return {
     profile,
     webhookMaxConnections: integer(env, 'WEBHOOK_MAX_CONNECTIONS', maxDownloads === 1 ? 1 : 40, 1, 100),
@@ -82,6 +96,9 @@ export function loadConfig(env = process.env) {
     cacheTtl: integer(env, 'CACHE_TTL_SECONDS', 86400, 0, 31_536_000),
     maxDownloads,
     ytDlpPath,
+    ytDlpCookies,
+    ytDlpCookiesB64,
+    ytDlpCookiesPath,
     rapidApiKey: env.RAPID_API_KEY?.trim(),
   };
 }

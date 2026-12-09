@@ -7,7 +7,7 @@ const tailReadBytes = 16_384;
 
 export function createLogger(config) {
   const { logPath } = config;
-  const secrets = [...new Set([config.token, config.webhookSecret, config.rapidApiKey]
+  const secrets = [...new Set([config.token, config.webhookSecret, config.rapidApiKey, config.ytDlpCookiesB64]
     .filter(Boolean)
     .flatMap((secret) => [secret, encodeURIComponent(secret)]))];
   let pending = Promise.resolve();

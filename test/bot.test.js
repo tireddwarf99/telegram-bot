@@ -211,6 +211,67 @@ test('existing hosted settings activate the webhook and accept the legacy Telegr
   assert.equal(loadConfig({ ...env, TELEGRAM_WEBHOOK_SECRET: 'existing-secret-123' }).webhookSecret, 'existing-secret-123');
   assert.equal(loadConfig({ ...env, BOT_MODE: 'polling' }).mode, 'polling');
   assert.equal(loadConfig({ BOT_TOKEN: token }).mode, 'polling');
+  const encodedCookies = Buffer.from('# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\n').toString('base64');
+  assert.equal(loadConfig({ BOT_TOKEN: token, YTDLP_COOKIES_B64: encodedCookies }).ytDlpCookies,
+    '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tval\n');
+  assert.equal(loadConfig({ BOT_TOKEN: token, YTDLP_COOKIES_PATH: '/etc/secrets/cookies.txt' }).ytDlpCookiesPath,
+    '/etc/secrets/cookies.txt');
+  assert.throws(() => loadConfig({ BOT_TOKEN: token, YTDLP_COOKIES_B64: 'not-valid-base64!' }), /YTDLP_COOKIES_B64/);
+});
+
+test('YouTube cookies are copied to a temporary file for Shorts only and cleaned up afterward', async (t) => {
+  const { dir, config } = await fixture(t);
+  const sourceCookies = join(dir, 'secret-cookies.txt');
+  const cookieText = '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ttest123\n';
+  await writeFile(sourceCookies, cookieText);
+
+  const destination = join(config.tempDir, 'short-cookies.mp4');
+  let passedCookiesPath;
+  const [[, ytFromFile]] = createYouTubeProviders({ ...config, ytDlpPath: 'yt-dlp', ytDlpCookiesPath: sourceCookies },
+    async (_executable, args) => {
+      passedCookiesPath = args[args.indexOf('--cookies') + 1];
+      assert.ok(passedCookiesPath && passedCookiesPath !== sourceCookies);
+      assert.equal(await readFile(passedCookiesPath, 'utf8'), cookieText);
+      const outPath = args[args.indexOf('--output') + 1].replace('.%(ext)s', '.mp4');
+      await writeFile(outPath, 'short video');
+      return { stdout: JSON.stringify({ id: 'xAbCdEf_123', url: short, filepath: outPath }) };
+    }, { ffmpeg: false });
+  await ytFromFile(short)[0].download(destination, new AbortController().signal);
+  assert.equal(await readFile(destination, 'utf8'), 'short video');
+  await rm(destination);
+  assert.deepEqual(await readdir(config.tempDir), []);
+
+  const [[, ytFromB64]] = createYouTubeProviders({ ...config, ytDlpPath: 'yt-dlp', ytDlpCookies: cookieText },
+    async (_executable, args) => {
+      const cookiesArg = args[args.indexOf('--cookies') + 1];
+      assert.equal(await readFile(cookiesArg, 'utf8'), cookieText);
+      const outPath = args[args.indexOf('--output') + 1].replace('.%(ext)s', '.mp4');
+      await writeFile(outPath, 'short video b64');
+      return { stdout: JSON.stringify({ id: 'xAbCdEf_123', url: short, filepath: outPath }) };
+    }, { ffmpeg: false });
+  await ytFromB64(short)[0].download(destination, new AbortController().signal);
+  assert.equal(await readFile(destination, 'utf8'), 'short video b64');
+  await rm(destination);
+  assert.deepEqual(await readdir(config.tempDir), []);
+
+  // TikTok and Instagram yt-dlp providers must NEVER receive YouTube cookies.
+  const [, tikTokYtDlp] = createProviders({ ...config, ytDlpPath: 'yt-dlp', ytDlpCookies: cookieText },
+    async (_executable, args) => {
+      assert.ok(!args.includes('--cookies'));
+      await writeFile(destination, 'tiktok');
+      return { stdout: JSON.stringify({ id: '123', url: media, filepath: destination }) };
+    }).at(-1);
+  await tikTokYtDlp(post)[0].download(destination, new AbortController().signal);
+  await rm(destination);
+
+  const [, igYtDlp] = createInstagramProviders({ ...config, ytDlpPath: 'yt-dlp', ytDlpCookies: cookieText },
+    async (_executable, args) => {
+      assert.ok(!args.includes('--cookies'));
+      await writeFile(destination, 'ig');
+      return { stdout: JSON.stringify({ id: 'Test_456', url: media, filepath: destination }) };
+    }).at(-1);
+  await igYtDlp(reel)[0].download(destination, new AbortController().signal);
+  await rm(destination);
 });
 
 test('a batch falls back across providers and shares a file until every delivery is done', async (t) => {
