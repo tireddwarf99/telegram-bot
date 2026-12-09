@@ -6,13 +6,14 @@ const quit = new AbortController();
 let log;
 
 try {
-  loadLocalEnv();
-  const config = loadConfig();
-  log = createLogger(config);
   process.once('SIGINT', () => quit.abort());
   process.once('SIGTERM', () => quit.abort());
   const seen = new Set();
-  while (await runBot(config, log, quit.signal, seen)) {
+  for (;;) {
+    loadLocalEnv();
+    const config = loadConfig();
+    log = createLogger(config);
+    if (!await runBot(config, log, quit.signal, seen)) break;
     log.info('Restarting application');
   }
 } catch (error) {

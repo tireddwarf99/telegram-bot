@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,13 +12,15 @@ import { createBot } from '../src/bot.js';
 import { loadConfig } from '../src/config.js';
 import { Database } from '../src/database.js';
 import { createDownloads, findLinks } from '../src/downloads.js';
-import { createMediaRequest } from '../src/http.js';
 import { instagramLooter } from '../src/instagram.js';
+import { createLogger } from '../src/log.js';
 import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
-import { createInstagramProviders, createProviders, createYouTubeProviders, fxTikTokMedia } from '../src/providers.js';
-import { createTelegram } from '../src/telegram.js';
+import {
+  createInstagramProviders, createProviders, createYouTubeProviders, fxTikTokMedia, resolveTikTok,
+} from '../src/providers.js';
+import { createTelegram, TelegramError } from '../src/telegram.js';
 
-const log = { debug() {}, info() {}, warn() {}, error() {}, tail: () => 'provider <response>' };
+const log = { debug() {}, info() {}, warn() {}, error() {}, tail: async () => 'provider <response>' };
 const post = 'https://www.tiktok.com/@example/video/123';
 const reel = 'https://www.instagram.com/reel/Test_456/';
 const short = 'https://www.youtube.com/shorts/xAbCdEf_123';
@@ -41,39 +41,6 @@ async function fixture(t) {
   await mkdir(config.tempDir);
   return { dir, config };
 }
-
-test('media HTTPS requests tunnel through HTTP CONNECT and SOCKS4', async (t) => {
-  const target = 'https://example.com/file.mp4';
-  const signal = AbortSignal.timeout(5000);
-  const resolvePublic = async (hostname) => {
-    assert.equal(hostname, 'example.com');
-    return [{ address: '93.184.216.34', family: 4 }];
-  };
-
-  const openProxy = async (onData) => {
-    const data = deferred();
-    const server = createServer((socket) => socket.once('data', (chunk) => {
-      data.resolve(chunk);
-      onData(socket);
-    }));
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    t.after(() => new Promise((resolve) => server.close(resolve)));
-    return { port: server.address().port, data: data.promise };
-  };
-
-  const http = await openProxy((socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n'));
-  const viaHttp = createMediaRequest('http://127.0.0.1:' + http.port, { resolvePublic });
-  const { response } = await viaHttp(target, { signal });
-  assert.equal(response.statusCode, 502);
-  response.resume();
-  assert.match((await http.data).toString(), /^CONNECT 93\.184\.216\.34:443 HTTP\/1\.1\r\n/);
-
-  const socks = await openProxy((socket) => socket.end(Buffer.from([0, 91, 0, 0, 0, 0, 0, 0])));
-  const viaSocks = createMediaRequest('socks4://127.0.0.1:' + socks.port, { resolvePublic });
-  await assert.rejects(viaSocks(target, { signal }), /rejected/i);
-  assert.deepEqual((await socks.data).subarray(0, 8), Buffer.from([4, 1, 1, 187, 93, 184, 216, 34]));
-});
 
 test('the download transport is shared by the provider request and the media file', async (t) => {
   const { config } = await fixture(t);
@@ -100,22 +67,23 @@ test('the download transport is shared by the provider request and the media fil
   assert.equal(calls[0].searchParams.get('url'), post);
 });
 
-test('yt-dlp receives the configured proxy and retries an incomplete TikTok response once', async (t) => {
+test('yt-dlp retries an incomplete TikTok response once over IPv4 without proxy flags', async (t) => {
   const { config } = await fixture(t);
   const destination = join(config.tempDir, 'video.mp4');
-  const proxy = 'socks5://proxy.example:1080';
   let attempts = 0;
-  const [, provider] = createProviders({ ...config, ytDlpPath: 'yt-dlp', ytDlpProxy: proxy },
+  const [, provider] = createProviders({ ...config, ytDlpPath: 'yt-dlp' },
     async (executable, args) => {
       assert.equal(executable, 'yt-dlp');
-      assert.equal(args[args.indexOf('--proxy') + 1], proxy);
+      assert.ok(!args.includes('--proxy'));
       assert.equal(args.at(-1), post);
       if (++attempts === 1) {
+        assert.ok(!args.includes('--force-ipv4'));
         await writeFile(destination, 'incomplete');
         throw Object.assign(new Error('download failed'), { stderr: 'ERROR: Unable to download webpage: 8 bytes missing' });
       }
+      assert.ok(args.includes('--force-ipv4'));
       assert.deepEqual(await readdir(config.tempDir), []);
-      return { stdout: JSON.stringify({ id: '123', url: media, filepath: destination }) };
+      return { stdout: `non-json notice\n${JSON.stringify({ id: '123', url: media, filepath: destination })}` };
     }).at(-1);
   const [candidate] = provider(post);
   const video = await candidate.download(destination, new AbortController().signal);
@@ -123,31 +91,48 @@ test('yt-dlp receives the configured proxy and retries an incomplete TikTok resp
   assert.equal(attempts, 2);
 });
 
-test('the Shorts link retries once when the proxy closes the connection', async (t) => {
+test('the Shorts link retries once on connection reset and adapts when ffmpeg is absent', async (t) => {
   const { config } = await fixture(t);
   const url = 'https://www.youtube.com/shorts/vIptcQcj3BA';
-  const proxy = 'socks4://proxy.example:1080';
   const attempts = [];
-  const [[, provider]] = createYouTubeProviders({ ...config, ytDlpPath: 'yt-dlp', ytDlpProxy: proxy },
-    async (executable, args) => {
+  const [[, providerWithFfmpeg]] = createYouTubeProviders({ ...config, ytDlpPath: 'yt-dlp' },
+    async (_executable, args) => {
       assert.equal(args.at(-1), url);
-      assert.equal(args[args.indexOf('--proxy') + 1], proxy);
+      assert.ok(!args.includes('--proxy'));
       assert.equal(args[args.indexOf('--remux-video') + 1], 'mp4');
       assert.match(args[args.indexOf('--output') + 1], /video\.%\(ext\)s$/);
       attempts.push(args[args.indexOf('--output') + 1]);
       throw Object.assign(new Error('download failed'), {
         stderr: 'ERROR: Unable to download API page: [WinError 10054] An existing connection was forcibly closed by the remote host',
       });
-    });
-  const [candidate] = provider(findLinks({ text: url })[0]);
+    }, { ffmpeg: true });
+  const [candidate] = providerWithFfmpeg(findLinks({ text: url })[0]);
   await assert.rejects(candidate.download(join(config.tempDir, 'video.mp4'), new AbortController().signal),
     { reason: 'temporary' });
   assert.equal(attempts.length, 2);
   assert.notEqual(attempts[0], attempts[1]);
   assert.deepEqual(await readdir(config.tempDir), []);
+
+  // Without ffmpeg (e.g. Render free Node runtime), yt-dlp must request progressive formats only
+  // and rename the actual filepath reported in after_move (even if .webm).
+  const destination = join(config.tempDir, 'no-ffmpeg.mp4');
+  const [[, providerNoFfmpeg]] = createYouTubeProviders({ ...config, ytDlpPath: 'yt-dlp' },
+    async (_executable, args) => {
+      assert.ok(!args.includes('--remux-video'));
+      assert.ok(!args.includes('--merge-output-format'));
+      assert.ok(!args[args.indexOf('--format') + 1].includes('+'));
+      const outPath = args[args.indexOf('--output') + 1].replace('.%(ext)s', '.webm');
+      await writeFile(outPath, 'progressive webm');
+      return { stdout: JSON.stringify({ id: 'vIptcQcj3BA', url, filepath: outPath }) };
+    }, { ffmpeg: false });
+  const [noFfmpegCandidate] = providerNoFfmpeg(url);
+  await noFfmpegCandidate.download(destination, new AbortController().signal);
+  assert.equal(await readFile(destination, 'utf8'), 'progressive webm');
+  await rm(destination);
+  assert.deepEqual(await readdir(config.tempDir), []);
 });
 
-test('Instagram yt-dlp retries timed out requests over IPv4 without a proxy and avoids duplicate error prefixes', async (t) => {
+test('Instagram yt-dlp retries timed out requests over IPv4 and avoids duplicate error prefixes', async (t) => {
   const { config } = await fixture(t);
   const db = new Database(':memory:');
   t.after(() => db.close());
@@ -222,6 +207,7 @@ test('existing hosted settings activate the webhook and accept the legacy Telegr
   assert.match(config.webhookSecret, /^[a-f0-9]{64}$/);
   assert.equal(config.port, 10100);
   assert.equal(config.maxDownloads, 1);
+  assert.equal('ytDlpProxy' in config, false);
   assert.equal(loadConfig({ ...env, TELEGRAM_WEBHOOK_SECRET: 'existing-secret-123' }).webhookSecret, 'existing-secret-123');
   assert.equal(loadConfig({ ...env, BOT_MODE: 'polling' }).mode, 'polling');
   assert.equal(loadConfig({ BOT_TOKEN: token }).mode, 'polling');
@@ -274,7 +260,7 @@ test('a batch falls back across providers and shares a file until every delivery
   assert.equal(calls.length, 2);
 });
 
-test('the SQLite migration retains cached videos from the Python schema', async (t) => {
+test('the SQLite migration retains cached videos, stores headers, and prunes expired cache', async (t) => {
   const { dir } = await fixture(t);
   const path = join(dir, 'legacy.db');
   const old = new DatabaseSync(path);
@@ -293,20 +279,34 @@ test('the SQLite migration retains cached videos from the Python schema', async 
     assert.equal(cached.fileId, 'legacy');
     assert.equal(cached.fileKind, 'video');
     assert.equal(cached.hd, false);
+    assert.deepEqual(cached.headers, {});
+
+    db.saveCache(reel, {
+      id: 'instagram:Test_456', url: 'https://kkinstagram.com/reel/Test_456/', provider: 'kkinstagram', hd: false,
+      headers: { 'user-agent': 'TelegramBot (like TwitterBot)', referer: 'https://www.instagram.com/' },
+    });
+    const reelCached = db.getCache('instagram:Test_456', 3600);
+    assert.deepEqual(reelCached.headers, {
+      'user-agent': 'TelegramBot (like TwitterBot)', referer: 'https://www.instagram.com/',
+    });
+
+    db.sqlite.exec("UPDATE cache SET created_at = datetime('now', '-2 hours') WHERE video_id = '123'");
+    assert.equal(db.pruneCache(3600), 1);
+    assert.equal(db.getCache('123', 3600), null);
+    assert.notEqual(db.getCache('instagram:Test_456', 3600), null);
   } finally {
     db.close();
   }
 });
 
-test('an oversized candidate is cleaned up and only returned when no uploadable version exists', async (t) => {
+test('an oversized candidate is cleaned up even without a direct URL and only returned when no uploadable version exists', async (t) => {
   const { config } = await fixture(t);
   const db = new Database(':memory:');
   t.after(() => db.close());
   const oversized = {
-    url: 'https://video.example.com/oversized.mp4',
     download: async (path) => {
       await writeFile(path, 'partial file');
-      return { url: 'https://video.example.com/oversized.mp4', oversized: true, hd: true };
+      return { url: null, oversized: true, hd: true };
     },
   };
   const providers = [['large', async () => [oversized]]];
@@ -319,6 +319,7 @@ test('an oversized candidate is cleaned up and only returned when no uploadable 
   };
   await createDownloads(setup).withVideo(post, async (video) => {
     assert.equal(video.oversized, true);
+    assert.equal(video.url, null);
     assert.deepEqual(await readdir(config.tempDir), []);
   });
   providers.push(['small', async () => [{ url: media }]]);
@@ -388,15 +389,17 @@ test('group videos are standalone with the sender caption and only replace succe
   });
   t.after(() => new Promise((resolve) => webhook.close(resolve)));
   const requestWebhook = (method, url, body, token) => new Promise((resolve) => {
-    const request = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), {
+    const raw = typeof body === 'string' ? body : body ? JSON.stringify(body) : '';
+    const request = Object.assign(Readable.from(raw ? [Buffer.from(raw)] : []), {
       method, url, headers: { 'x-telegram-bot-api-secret-token': token },
     });
     webhook.emit('request', request, { writeHead: (status) => ({ end: () => resolve(status) }) });
   });
   assert.equal(await requestWebhook('GET', '/health'), 503);
   ready = true;
-  assert.equal(await requestWebhook('GET', '/health'), 200);
+  assert.equal(await requestWebhook('GET', '/health?probe=1'), 200);
   const submit = (body, token) => requestWebhook('POST', '/webhook', body, token);
+  assert.equal(await submit('x'.repeat(1_000_001), secret), 413);
   const sender = 'Ира 😀 <& Петрова';
   const codeEntities = [{ type: 'code', offset: 0, length: sender.length }];
   const message = (text, id = 88, messageId = 101) => ({
@@ -430,6 +433,9 @@ test('group videos are standalone with the sender caption and only replace succe
     assert.equal(deleted.length, 1);
     assert.ok(calls.indexOf(deleted[0]) > calls.findIndex(({ params }) => params === upload));
   }
+
+  // Group-only user is not included in DM broadcast list until they interact in private chat.
+  assert.deepEqual(db.userIds(), []);
 
   config.maxUploadBytes = 5;
   const batchStart = calls.length;
@@ -479,6 +485,15 @@ test('group videos are standalone with the sender caption and only replace succe
   for (const { params } of privateUploads) {
     assert.ok(!('caption' in params) && !('caption_entities' in params));
   }
+  assert.deepEqual(db.userIds(), [89]);
+
+  // Anonymous group admin bot posts should work without polluting the users table.
+  await bot.handle({ message: {
+    text: post, message_id: 109, chat: { id: -100111, type: 'supergroup' },
+    from: { id: 1087968824, is_bot: true, first_name: 'Group' },
+    sender_chat: { id: -100111, title: 'My Group' },
+  } });
+  assert.deepEqual(db.userIds(), [89]);
 
   await bot.handle({ message: message('/ban 88', 77) });
   const count = calls.length;
@@ -487,9 +502,43 @@ test('group videos are standalone with the sender caption and only replace succe
   await bot.handle({ message: message('/unban 88', 77) });
   await bot.handle({ message: message('/restart@TestDownloaderBot', 77) });
   assert.equal(restartCount, 1);
-  assert.equal(db.stats().total_downloads, 10);
-  assert.equal(db.stats().total_failed, 2);
   assert.deepEqual(await readdir(config.tempDir), []);
+});
+
+test('callback queries ignore duplicate unmodified edits and stats commands are removed', async () => {
+  const db = new Database(':memory:');
+  const calls = [];
+  const bot = createBot({
+    telegram: {
+      call: async (method, params) => {
+        calls.push({ method, params });
+        if (method === 'editMessageText') {
+          throw new TelegramError('editMessageText', 400, 'Bad Request: message is not modified');
+        }
+      },
+    },
+    botUser: { id: 99, username: 'TestDownloaderBot' },
+    db, log, signal: new AbortController().signal, config: { adminIds: new Set([77]) },
+    downloads: { withVideo: async () => false },
+  });
+  try {
+    await bot.handle({
+      callback_query: {
+        id: 'cb1',
+        from: { id: 10, first_name: 'Bob' },
+        data: 'menu:help',
+        message: { message_id: 5, chat: { id: 10, type: 'private' } },
+      },
+    });
+    assert.deepEqual(calls.map(({ method }) => method), ['answerCallbackQuery', 'editMessageText']);
+
+    calls.length = 0;
+    await bot.handle({ message: { text: '/stats', message_id: 6, chat: { id: 10, type: 'private' }, from: { id: 10 } } });
+    await bot.handle({ message: { text: '/adminstats', message_id: 7, chat: { id: 77, type: 'private' }, from: { id: 77 } } });
+    assert.equal(calls.length, 0);
+  } finally {
+    db.close();
+  }
 });
 
 test('Instagram Looter2 sends the key only to its API host and classifies the returned media', async () => {
@@ -672,7 +721,29 @@ test('the chat action repeats while simultaneous requests in the same topic are 
   assert.deepEqual(calls.filter(({ method }) => method === 'deleteMessage').map(({ params }) => params.message_id), [11, 12]);
 });
 
-test('polling preserves pending updates and acknowledges them by offset', async () => {
+test('logger redacts raw, encoded, and URL-embedded secrets and tails cleanly', async (t) => {
+  const { dir } = await fixture(t);
+  const logger = createLogger({
+    logPath: join(dir, 'bot.log'),
+    logLevel: 'INFO',
+    token: '123:secretToken',
+    webhookSecret: 'hook-secret',
+    rapidApiKey: 'rapid-key',
+  });
+  logger.info('raw 123:secretToken encoded 123%3AsecretToken url https://user:pass@example.com/path');
+  const tail = await logger.tail();
+  assert.ok(!tail.includes('secretToken'));
+  assert.ok(!tail.includes('user:pass'));
+  assert.ok(tail.includes('[redacted]'));
+});
+
+test('resolveTikTok resolves /t/ short links and polling preserves pending updates', async () => {
+  const resolved = await resolveTikTok('https://www.tiktok.com/t/ZT8abc123/', new AbortController().signal, async (url) => {
+    assert.equal(url, 'https://www.tiktok.com/t/ZT8abc123/');
+    return { response: { destroy() {} }, url: new URL(post) };
+  });
+  assert.equal(resolved, post);
+
   const controller = new AbortController();
   const received = [];
   const telegram = { call: async (method, params) => {
@@ -691,11 +762,12 @@ test('polling preserves pending updates and acknowledges them by offset', async 
   assert.deepEqual(received, [23]);
   assert.deepEqual(findLinks({
     text: [
-      `Here: (${post}). https://vt.tiktok.com/Short/ ${reel}`,
+      `Here: (${post}). https://vt.tiktok.com/Short/ https://www.tiktok.com/t/ZT8abc/ ${reel}`,
+      'https://www.tiktok.com/@profile https://www.tiktok.com/tag/funny https://www.tiktok.com/live',
       'https://instagram.com/p/photo/ https://tiktok.com.bad.example/blocked',
       'https://www.youtube.com/watch?v=xAbCdEf_123 https://youtube.com/shorts/abc',
       'https://youtube.com.bad.example/shorts/xAbCdEf_123',
     ].join(' '),
     entities: [{ type: 'text_link', url: 'https://m.tiktok.com/v/321.html' }, { type: 'text_link', url: short }],
-  }), [post, 'https://vt.tiktok.com/Short/', reel, 'https://m.tiktok.com/v/321.html', short]);
+  }), [post, 'https://vt.tiktok.com/Short/', 'https://www.tiktok.com/t/ZT8abc/', reel, 'https://m.tiktok.com/v/321.html', short]);
 });

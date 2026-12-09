@@ -1,9 +1,6 @@
 import { lookup } from 'node:dns';
 import { request } from 'node:https';
 import { BlockList, isIP } from 'node:net';
-import { promisify } from 'node:util';
-import { HttpsProxyAgent } from 'https-proxy-agent';
-import { SocksProxyAgent } from 'socks-proxy-agent';
 
 export const browserHeaders = { 'user-agent': 'Mozilla/5.0' };
 export const tiktokHosts = new Set(['tiktok.com', 'www.tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com', 'm.tiktok.com']);
@@ -35,23 +32,9 @@ function publicLookup(hostname, options, callback) {
   });
 }
 
-const lookupPublic = promisify(publicLookup);
-
-export function createMediaRequest(proxy, { resolvePublic = lookupPublic } = {}) {
-  if (!proxy) return getResponse;
-  const endpoint = URL.parse(proxy);
-  const protocol = endpoint?.protocol;
-  const http = protocol === 'http:' || protocol === 'https:';
-  if (!http && !/^socks(?:4a?|5h?)?:$/.test(protocol ?? '')) {
-    throw new Error('YTDLP_PROXY must be an HTTP(S) or SOCKS proxy URL');
-  }
-  const socksAgent = http ? null : new SocksProxyAgent(endpoint, { timeout: 15_000 });
-  const ipv4Only = protocol === 'socks4:' || protocol === 'socks4a:';
-  return (value, options) => {
-    const signal = AbortSignal.any([AbortSignal.timeout(120_000), ...(options?.signal ? [options.signal] : [])]);
-    const agent = socksAgent ?? new HttpsProxyAgent(endpoint, { signal });
-    return getResponse(value, { ...options, signal }, { agent, ipv4Only, resolvePublic });
-  };
+function omitHeaders(headers, ...names) {
+  const dropped = new Set(names);
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !dropped.has(name.toLowerCase())));
 }
 
 export function httpsUrl(value, base) {
@@ -64,22 +47,13 @@ export function httpsUrl(value, base) {
   return url;
 }
 
-export async function getResponse(value, { signal, allowedHosts, method = 'GET', headers = {}, body } = {}, proxy) {
+export async function getResponse(value, { signal, allowedHosts, method = 'GET', headers = {}, body } = {}) {
   let url = httpsUrl(value instanceof URL ? value.href : value);
   for (let redirects = 0; redirects <= 5; redirects++) {
     if (allowedHosts && !allowedHosts.has(url.hostname)) throw new Error('Unexpected redirect hostname');
-    let connection = { lookup: publicLookup, agent: false };
-    if (proxy) {
-      signal?.throwIfAborted();
-      // Pin the CONNECT or SOCKS destination to an address approved by the public DNS filter.
-      const addresses = await proxy.resolvePublic(url.hostname, { all: true });
-      signal?.throwIfAborted();
-      const address = addresses.find(({ family }) => family === 4) ?? (proxy.ipv4Only ? null : addresses[0]);
-      if (!address) throw new Error('The remote hostname has no public IPv4 address');
-      connection = { hostname: address.address, servername: url.hostname, agent: proxy.agent };
-    }
+    const requestHeaders = { ...omitHeaders(headers, 'host'), host: url.host };
     const response = await new Promise((resolve, reject) => {
-      const req = request(url, { ...connection, method, headers: { host: url.host, ...headers }, signal }, resolve);
+      const req = request(url, { lookup: publicLookup, agent: false, method, headers: requestHeaders, signal }, resolve);
       req.on('error', reject);
       req.end(body);
     });
@@ -90,16 +64,14 @@ export async function getResponse(value, { signal, allowedHosts, method = 'GET',
     response.destroy();
     const next = httpsUrl(responseHeaders.location, url);
     if (next.origin !== url.origin) {
-      // Never pass a provider's session cookies to another origin.
-      const { cookie, ...otherHeaders } = headers;
-      headers = otherHeaders;
+      // Never pass session cookies or API credentials to another origin.
+      headers = omitHeaders(headers, 'cookie', 'authorization', 'x-rapidapi-key');
       if (method !== 'GET' && (statusCode === 307 || statusCode === 308)) {
         throw new Error('Refusing to forward a form to another origin');
       }
     }
     if (statusCode === 303 || (method === 'POST' && (statusCode === 301 || statusCode === 302))) {
-      const { 'content-length': length, 'content-type': type, ...otherHeaders } = headers;
-      headers = otherHeaders;
+      headers = omitHeaders(headers, 'content-length', 'content-type');
       method = 'GET';
       body = undefined;
     }

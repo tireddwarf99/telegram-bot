@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { telegramUploadLimit } from './config.js';
-import { browserHeaders, createMediaRequest, httpsUrl, tiktokHosts } from './http.js';
+import { browserHeaders, getResponse, httpsUrl, tiktokHosts } from './http.js';
 import { instagramId, isInstagramReel, resolveInstagram } from './instagram.js';
 import { DownloadError, isTransient, remoteError } from './media-errors.js';
 import {
@@ -14,15 +14,24 @@ import {
 
 class TooLarge extends Error {}
 const photoUploadLimit = 10_000_000;
+const maxCarouselPhotos = 35;
 const photoExtensions = new Map([['image/jpeg', 'jpg'], ['image/png', 'png'], ['image/webp', 'webp']]);
 const youtubeHosts = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com']);
+const tiktokShortHosts = new Set(['vm.tiktok.com', 'vt.tiktok.com']);
+const tiktokPostPath = /^\/(?:@[^/]+\/(?:video|photo)\/\d+|(?:video|photo)\/\d+|v\/\d+(?:\.html)?|t\/[A-Za-z0-9_-]+)\/?$/i;
+
+function isTikTokLink(url) {
+  if (!tiktokHosts.has(url.hostname)) return false;
+  if (tiktokShortHosts.has(url.hostname)) return /^\/[A-Za-z0-9_-]+\/?$/.test(url.pathname);
+  return tiktokPostPath.test(url.pathname);
+}
 
 function shortId(url) {
   return youtubeHosts.has(url.hostname) ? url.pathname.match(/^\/shorts\/([A-Za-z0-9_-]{11})\/?$/)?.[1] : undefined;
 }
 
 export function linkPlatform(url) {
-  if (tiktokHosts.has(url.hostname) && url.pathname !== '/') return 'tiktok';
+  if (isTikTokLink(url)) return 'tiktok';
   if (isInstagramReel(url)) return 'instagram';
   if (shortId(url)) return 'youtube';
   return null;
@@ -53,8 +62,9 @@ export function findLinks(message) {
   return [...unique.values()];
 }
 
-async function streamVideo(video, path, signal, request) {
-  const result = await streamMedia(video, path, signal, request, {
+async function streamVideo(video, path, signal, request, platform) {
+  const defaultHeaders = platform === 'tiktok' ? { referer: 'https://www.tiktok.com/' } : {};
+  const result = await streamMedia({ ...video, headers: { ...defaultHeaders, ...video.headers } }, path, signal, request, {
     kind: 'video',
     limit: telegramUploadLimit,
     accepts: (type) => !/^(?:text\/|image\/|audio\/|application\/(?:json|(?:vnd\.apple\.)?mpegurl))/i.test(type),
@@ -64,7 +74,8 @@ async function streamVideo(video, path, signal, request) {
 }
 
 async function downloadPhoto(url, path, signal, request) {
-  const { contentType } = await streamMedia({ url, headers: { accept: 'image/jpeg,image/png,image/webp' } },
+  const { contentType } = await streamMedia(
+    { url, headers: { referer: 'https://www.tiktok.com/', accept: 'image/jpeg,image/png,image/webp' } },
     path, signal, request, {
       kind: 'photo',
       limit: photoUploadLimit,
@@ -76,7 +87,7 @@ async function downloadPhoto(url, path, signal, request) {
 
 async function streamMedia(media, path, signal, request, { kind, limit, accepts, limitError }) {
   const { response } = await request(media.url, {
-    headers: { ...browserHeaders, referer: 'https://www.tiktok.com/', ...media.headers },
+    headers: { ...browserHeaders, ...media.headers },
     signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
   });
   const contentType = (response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
@@ -110,23 +121,27 @@ export function createLimiter(max, signal) {
   let active = 0;
   const waiting = [];
   return async (action) => {
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     if (!max) return action();
-    if (active === max) await new Promise((resolve, reject) => {
-      const wake = () => {
-        signal.removeEventListener('abort', abort);
-        resolve();
-      };
-      const abort = () => {
-        waiting.splice(waiting.indexOf(wake), 1);
-        reject(signal.reason);
-      };
-      waiting.push(wake);
-      signal.addEventListener('abort', abort, { once: true });
-    });
-    else active++;
+    if (active >= max) {
+      await new Promise((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener('abort', abort);
+          resolve();
+        };
+        const abort = () => {
+          const index = waiting.indexOf(wake);
+          if (index !== -1) waiting.splice(index, 1);
+          reject(signal.reason);
+        };
+        waiting.push(wake);
+        signal?.addEventListener('abort', abort, { once: true });
+      });
+    } else {
+      active++;
+    }
     try {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       return await action();
     } finally {
       const next = waiting.shift();
@@ -138,7 +153,7 @@ export function createLimiter(max, signal) {
 
 export function createDownloads({
   config, db, log, signal,
-  request = createMediaRequest(config.ytDlpProxy),
+  request = getResponse,
   providers = createProviders(config, undefined, request), instagramProviders = createInstagramProviders(config, undefined, request),
   youtubeProviders = createYouTubeProviders(config),
   stream = streamVideo, streamPhoto = downloadPhoto, resolve = resolveTikTok, resolveReel = resolveInstagram,
@@ -160,7 +175,7 @@ export function createDownloads({
   }
 
   async function materializePhotos(candidate, provider, id) {
-    const urls = candidate.images.slice(0, 35).map((url) => httpsUrl(url, candidate.baseUrl).href);
+    const urls = candidate.images.slice(0, maxCarouselPhotos).map((url) => httpsUrl(url, candidate.baseUrl).href);
     const photos = [];
     try {
       for (const url of urls) {
@@ -176,15 +191,24 @@ export function createDownloads({
     }
   }
 
-  async function materialize(candidate, provider, id, cacheKey) {
+  async function materialize(candidate, provider, id, cacheKey, platform) {
     const path = join(config.tempDir, `media-${randomUUID()}.mp4`);
     let video;
     try {
       const metadata = candidate.download ? await candidate.download(path, signal) : candidate;
+      if (metadata.oversized) {
+        let url = null;
+        try {
+          url = httpsUrl(metadata.url, metadata.baseUrl).href;
+        } catch {
+          // Direct download button is optional when the provider did not expose a public URL.
+        }
+        video = { id: id ?? cacheKey, provider, url, hd: Boolean(metadata.hd) };
+        throw new TooLarge('Video exceeds the Telegram upload limit');
+      }
       video = normalizeVideo(metadata, provider, id);
       video.id ??= cacheKey;
-      if (metadata.oversized) throw new TooLarge('Video exceeds the Telegram upload limit');
-      const size = candidate.download ? (await stat(path)).size : await stream(video, path, signal, request);
+      const size = candidate.download ? (await stat(path)).size : await stream(video, path, signal, request, platform);
       if (size === 0) throw new Error('Downloaded video is empty');
       if (size > telegramUploadLimit) throw new TooLarge('Video exceeds the Telegram upload limit');
       return { ...video, path, size };
@@ -210,7 +234,7 @@ export function createDownloads({
     let oversized;
     if (cached && cached.url !== canonical) {
       try {
-        const video = await materialize(cached, cached.provider, cached.id, cacheKey);
+        const video = await materialize(cached, cached.provider, cached.id, cacheKey, platform);
         if (!video.oversized) return video;
         oversized = video;
       } catch (error) {
@@ -242,7 +266,7 @@ export function createDownloads({
         let video;
         try {
           if (candidate.images?.length) return await materializePhotos(candidate, name, id);
-          video = await materialize(candidate, name, id, cacheKey);
+          video = await materialize(candidate, name, id, cacheKey, platform);
         } catch (error) {
           remember(error);
           reason = error.message;
@@ -307,6 +331,11 @@ export function createDownloads({
         } catch (error) {
           if (error.code !== 'ENOENT') throw error;
         }
+      }
+      try {
+        db.pruneCache(config.cacheTtl);
+      } catch (error) {
+        log.warn(`Cache pruning failed: ${error.message}`);
       }
     },
   };

@@ -1,3 +1,7 @@
+import { mediaMessages } from './messages.js';
+
+export { mediaMessages };
+
 export class DownloadError extends Error {
   constructor(message, reason = 'failure') {
     super(message);
@@ -11,14 +15,11 @@ export function remoteError(status) {
 
 export function isTransient(error) {
   const status = error.status ?? error.code;
+  const code = error.code ?? error.cause?.code;
   return status === 429 || (status >= 500 && status <= 599) ||
     error.name === 'TimeoutError' || error.cause?.name === 'TimeoutError' ||
-    ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN'].includes(error.code);
+    ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN'].includes(code);
 }
-
-// These chat messages come from the original Telegram Media Bot.
-import { mediaMessages } from './messages.js';
-export { mediaMessages };
 
 export function mediaErrorText(error, platform, messages = mediaMessages) {
   if (error.code === 413 || error.reason === 'too_large' ||

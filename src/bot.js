@@ -1,10 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { findLinks, linkPlatform } from './downloads.js';
 import { mediaErrorText, mediaMessages } from './media-errors.js';
+import { welcome, neutralWelcome, neutralMedia, help, about, menu, back, menuPages, notices } from './messages.js';
 import { isInvalidFile, TelegramError } from './telegram.js';
 
-import { welcome, neutralWelcome, neutralMedia, help, about, menu, back, menuPages, notices, formatStats } from './messages.js';
-const adminCommands = new Set(['adminstats', 'broadcast', 'clearcache', 'logs', 'ban', 'unban', 'restart']);
+const adminCommands = new Set(['broadcast', 'clearcache', 'logs', 'ban', 'unban', 'restart']);
 
 function escapeHtml(value) {
   return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -164,17 +164,14 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
 
   async function processLink(message, url) {
     const platform = linkPlatform(new URL(url));
-    const userId = message.from.id;
-    let video;
     let staleFileId;
     const deliver = async (result) => {
-      video = result;
       if (result.photos) {
         await sendPhotos(message, result.photos);
         return true;
       }
       if (result.oversized) {
-        const extra = platform !== 'youtube' && result.url.length <= 2048
+        const extra = platform !== 'youtube' && result.url && result.url.length <= 2048
           ? { reply_markup: { inline_keyboard: [[{ text: notices.download, url: result.url }]] } }
           : {};
         await send(message, errors.tooLarge, extra);
@@ -193,24 +190,19 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
       return true;
     };
 
-    let sentMedia;
     try {
       try {
-        sentMedia = await downloads.withVideo(url, deliver);
+        return await downloads.withVideo(url, deliver);
       } catch (error) {
         if (!staleFileId || !isInvalidFile(error)) throw error;
-        sentMedia = await downloads.withVideo(url, deliver, staleFileId);
+        return await downloads.withVideo(url, deliver, staleFileId);
       }
     } catch (error) {
       if (signal.aborted) return false;
       log.warn(`${platform} processing failed: ${error.message}`);
-      await bestEffort(() => db.record(userId, url, video, 'failed', trim(error.message, 2000)));
       await send(message, mediaErrorText(error, platform, errors));
       return false;
     }
-
-    await bestEffort(() => db.record(userId, url, video, 'success'));
-    return sentMedia;
   }
 
   async function broadcast(message, text) {
@@ -238,7 +230,6 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
   async function admin(message, command, args) {
     if (message.from.is_bot || !config.adminIds.has(message.from.id)) return;
     switch (command) {
-      case 'adminstats': return send(message, formatStats(db, true));
       case 'broadcast': return broadcast(message, args);
       case 'clearcache': return send(message, notices.cleared(db.clearCache()));
       case 'logs': {
@@ -267,8 +258,15 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
     if (!query.message || !query.data?.startsWith('menu:')) return;
     await bestEffort(() => call('answerCallbackQuery', { callback_query_id: query.id }));
     const page = query.data.slice(5);
-    const text = page === 'stats' ? formatStats(db) : page === 'main' ? greeting : menuPages.get(page);
-    if (text) await edit(query.message, text, { reply_markup: page === 'main' ? menu : back });
+    const text = page === 'main' ? greeting : menuPages.get(page);
+    if (!text) return;
+    try {
+      await edit(query.message, text, { reply_markup: page === 'main' ? menu : back });
+    } catch (error) {
+      if (!(error instanceof TelegramError && error.code === 400 && /message is not modified/i.test(error.message))) {
+        throw error;
+      }
+    }
   }
 
   return {
@@ -276,8 +274,11 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
       const { message, callback_query: query } = update;
       const user = query?.from ?? message?.from;
       if (!user || user.id === botUser.id || (user.is_bot && !message?.sender_chat)) return;
-      db.trackUser(user);
-      if (db.isBanned(user.id)) return;
+      if (!user.is_bot) {
+        const chatType = (query?.message ?? message)?.chat?.type;
+        db.trackUser(user, chatType === 'private');
+        if (db.isBanned(user.id)) return;
+      }
       if (query) return callback(query);
       const match = message.text?.match(/^\/(\w+)(?:@(\w+))?(?=\s|$)\s*([\s\S]*)/);
       if (match) {
@@ -289,7 +290,6 @@ export function createBot({ telegram, botUser, db, downloads, config, log, signa
           case 'start': return send(message, greeting, { reply_markup: menu });
           case 'help': return send(message, help);
           case 'about': return send(message, about);
-          case 'stats': return send(message, formatStats(db));
         }
       }
       const links = findLinks(message);

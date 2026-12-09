@@ -10,9 +10,5 @@
     "start": "node src/index.js",
     "postinstall": "node scripts/install-ytdlp.js",
     "test": "node --test"
-  },
-  "dependencies": {
-    "https-proxy-agent": "^9.1.0",
-    "socks-proxy-agent": "^10.1.0"
   }
 }

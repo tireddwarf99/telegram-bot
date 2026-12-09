@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { mkdtemp, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { telegramUploadLimit } from './config.js';
 import { browserHeaders, getResponse, httpsUrl, readText, tiktokHosts } from './http.js';
@@ -12,13 +12,26 @@ const ytDlpConnectionError = /(?:\b(?:connection reset|connection aborted|connec
 const snapTik = 'https://snaptik.app';
 const musicalDown = 'https://musicaldown.com';
 const sssTik = 'https://ssstik.io';
+const maxCarouselPhotos = 35;
+
+let ffmpegDetected;
+export function hasFfmpeg() {
+  if (ffmpegDetected === undefined) {
+    const probe = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+    ffmpegDetected = !probe.error && probe.status === 0;
+  }
+  return ffmpegDetected;
+}
 
 export function videoId(url) {
   return URL.parse(url)?.pathname.match(/\/(?:video|photo|v)\/(\d+)(?=\/|\.html$|$)/)?.[1] ?? null;
 }
 
 export async function resolveTikTok(url, signal, request = getResponse) {
-  if (!['vm.tiktok.com', 'vt.tiktok.com'].includes(new URL(url).hostname)) return url;
+  const parsed = new URL(url);
+  const isShort = parsed.hostname === 'vm.tiktok.com' || parsed.hostname === 'vt.tiktok.com' ||
+    /^\/t\/[A-Za-z0-9_-]+\/?$/.test(parsed.pathname);
+  if (!isShort) return url;
   try {
     const { response, url: resolved } = await request(url, {
       allowedHosts: tiktokHosts, headers: browserHeaders,
@@ -62,7 +75,7 @@ async function tikwm(url, signal, loadPage) {
   const page = await loadPage(endpoint, signal);
   const { code, data } = JSON.parse(page.text);
   if (code === 0 && Array.isArray(data?.images) && data.images.length) {
-    return [{ images: data.images, baseUrl: page.url }];
+    return [{ images: data.images.slice(0, maxCarouselPhotos), baseUrl: page.url }];
   }
   if (code !== 0 || !data?.hdplay && !data?.play) {
     throw new DownloadError('No video in TikWM response', code === 0 ? 'empty' : 'failure');
@@ -108,14 +121,15 @@ function formToken(html, name) {
 export async function fxTikTokMedia(source, signal, loadPage = getPage) {
   const url = new URL(source);
   const post = url.pathname.match(/^\/@[^/]+\/(photo|video)\/\d+(?=\/?$)/);
-  const short = ['vm.tiktok.com', 'vt.tiktok.com'].includes(url.hostname) &&
-    url.pathname.match(/^\/[A-Za-z0-9_-]+\/?$/)?.[0];
+  const short = (['vm.tiktok.com', 'vt.tiktok.com'].includes(url.hostname) &&
+    url.pathname.match(/^\/[A-Za-z0-9_-]+\/?$/)?.[0]) ||
+    url.pathname.match(/^\/t\/[A-Za-z0-9_-]+\/?$/)?.[0];
   const path = post?.[0] || short;
   if (!path) return [];
 
   let endpoint = new URL(path, 'https://tnktok.com');
   const images = new Set();
-  for (let index = 1; index <= 35 && images.size < 35; index++) {
+  for (let index = 1; index <= maxCarouselPhotos && images.size < maxCarouselPhotos; index++) {
     signal.throwIfAborted();
     if (index > 1) endpoint.searchParams.set('page', index);
     const page = await loadPage(endpoint, signal, { userAgent: 'TelegramBot (like TwitterBot)' });
@@ -132,7 +146,7 @@ export async function fxTikTokMedia(source, signal, loadPage = getPage) {
 
     const previousSize = images.size;
     for (const { key, content } of tags) {
-      if (images.size >= 35) break;
+      if (images.size >= maxCarouselPhotos) break;
       if (key === 'og:image' && content) images.add(httpsUrl(content, page.url).href);
     }
     // fxTikTok repeats the last page when asked for a page beyond the end.
@@ -202,27 +216,43 @@ async function dlpanda(url, signal, loadPage) {
   const page = await loadPage('https://dlpanda.com/wp-json/aio-dl/video-data/', signal, { form: { url } });
   const body = JSON.parse(page.text);
   const items = Array.isArray(body?.medias) ? body.medias : [body];
-  return items.filter(item => typeof item?.url === 'string' &&
+  return items.filter((item) => typeof item?.url === 'string' &&
     (/\.mp4(?:$|[?#])/i.test(item.url) || item.extension === 'mp4'))
-    .map(item => ({ url: item.url, title: body.title, baseUrl: page.url }));
+    .map((item) => ({ url: item.url, title: body.title, baseUrl: page.url }));
 }
 
-async function ytDlp(config, extractors, url, destination, signal, execute, extraArgs = []) {
+function parseJsonLines(stdout) {
+  const rows = [];
+  for (const line of String(stdout ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') rows.push(parsed);
+    } catch {
+      // Ignore non-JSON lines emitted by yt-dlp or plugins.
+    }
+  }
+  return rows;
+}
+
+async function ytDlp(config, extractors, url, destination, signal, execute, extraArgs = [], ffmpeg = true) {
   const progressive = `b[ext=mp4][filesize<=?${telegramUploadLimit}][filesize_approx<=?${telegramUploadLimit}]`;
   const youtube = extractors === 'youtube';
   const splitVideo = 'bv[ext=mp4][width<=1280][height<=1280]';
   const mp4Audio = '(ba[ext=m4a]/ba[ext=mp4])';
   const format = youtube
-    ? [
-      progressive, `(${splitVideo}[vcodec^=avc1]+${mp4Audio})`, `(${splitVideo}+${mp4Audio})`,
-      `(bv[ext=mp4]+${mp4Audio})`, 'b[ext=mp4]', 'b', '(bv+ba)',
-    ].join('/')
+    ? (ffmpeg
+      ? [
+        progressive, `(${splitVideo}[vcodec^=avc1]+${mp4Audio})`, `(${splitVideo}+${mp4Audio})`,
+        `(bv[ext=mp4]+${mp4Audio})`, 'b[ext=mp4]', 'b', '(bv+ba)',
+      ].join('/')
+      : `${progressive}/b[ext=mp4]/b`)
     : `${progressive}/b[ext=mp4]`;
   const extra = [
-    ...(youtube ? ['--js-runtimes', 'node', '--merge-output-format', 'mp4', '--remux-video', 'mp4'] : []),
+    ...(youtube ? ['--js-runtimes', 'node', ...(ffmpeg ? ['--merge-output-format', 'mp4', '--remux-video', 'mp4'] : [])] : []),
     ...extraArgs,
   ];
-  if (config.ytDlpProxy) extra.push('--proxy', config.ytDlpProxy);
   const outputTemplate = destination.replaceAll('%', '%%') + (youtube ? '.%(ext)s' : '');
   const fields = 'id,title,uploader,creator,duration,thumbnail,height,url,filesize,filesize_approx';
   let stdout;
@@ -242,7 +272,7 @@ async function ytDlp(config, extractors, url, destination, signal, execute, extr
       : null;
     if (detail) {
       const description = detail.slice('ERROR:'.length).trim()
-        .replace(/(?:https?|socks[45]a?h?):\/\/\S+/gi, '[URL]').slice(0, 300);
+        .replace(/https?:\/\/\S+/gi, '[URL]').slice(0, 300);
       if (youtube && /requested format is not available|no suitable formats|no video formats found|ffmpeg is not installed/i.test(description)) {
         throw new DownloadError(description, 'unsupported');
       }
@@ -252,32 +282,42 @@ async function ytDlp(config, extractors, url, destination, signal, execute, extr
     }
     throw new Error(`yt-dlp exited with code ${error.code ?? 'unknown'}`);
   }
-  const rows = stdout.trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
-  const complete = rows.findLast((info) => info.filepath);
+  const rows = parseJsonLines(stdout);
+  const complete = rows.findLast((info) => typeof info.filepath === 'string' && info.filepath);
   const info = complete ?? rows.at(-1);
-  const oversized = !complete && (info?.filesize ?? info?.filesize_approx ?? 0) > telegramUploadLimit;
+  const oversized = !complete && (
+    (info?.filesize ?? info?.filesize_approx ?? 0) > telegramUploadLimit ||
+    /larger than max-filesize/i.test(stdout)
+  );
   if (!complete && !oversized) throw new Error('yt-dlp did not download a file');
   return {
-    id: info.id == null ? null : String(info.id), title: info.title, author: info.uploader || info.creator,
-    duration: info.duration, thumbnail: info.thumbnail, url: info.url || (youtube ? url : null),
-    hd: info.height >= 720, oversized,
+    id: info?.id == null ? null : String(info.id), title: info?.title, author: info?.uploader || info?.creator,
+    duration: info?.duration, thumbnail: info?.thumbnail, url: info?.url || url,
+    hd: (info?.height ?? 0) >= 720, oversized, filepath: complete?.filepath,
   };
 }
 
-function nativeProvider(config, extractors, execute = runFile) {
+function nativeProvider(config, extractors, execute = runFile, ffmpeg = true) {
   return ['yt-dlp', (url) => [{
     async download(destination, signal) {
       const until = AbortSignal.any([signal, AbortSignal.timeout(120_000 + config.providerTimeout)]);
       const attempt = async (retry = false) => {
-        const extraArgs = retry && !config.ytDlpProxy ? ['--force-ipv4'] : [];
-        if (extractors !== 'youtube') return ytDlp(config, extractors, url, destination, until, execute, extraArgs);
+        const extraArgs = retry ? ['--force-ipv4'] : [];
+        if (extractors !== 'youtube') return ytDlp(config, extractors, url, destination, until, execute, extraArgs, ffmpeg);
 
         // FFmpeg and yt-dlp may leave separate audio and video files on a failed merge.
         const directory = await mkdtemp(join(dirname(destination), 'shorts-'));
         const output = join(directory, 'video');
         try {
-          const video = await ytDlp(config, extractors, url, output, until, execute, extraArgs);
-          if (!video.oversized) await rename(`${output}.mp4`, destination);
+          const video = await ytDlp(config, extractors, url, output, until, execute, extraArgs, ffmpeg);
+          if (!video.oversized) {
+            const produced = resolve(directory, video.filepath || `${output}.mp4`);
+            const rel = relative(directory, produced);
+            if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+              throw new Error('yt-dlp produced a file outside the temporary directory');
+            }
+            await rename(produced, destination);
+          }
           return video;
         } finally {
           await rm(directory, { recursive: true, force: true, maxRetries: 3 });
@@ -315,8 +355,8 @@ export function createInstagramProviders(config, execute, request = getResponse)
   return providers;
 }
 
-export function createYouTubeProviders(config, execute) {
-  return [nativeProvider(config, 'youtube', execute)];
+export function createYouTubeProviders(config, execute, { ffmpeg = hasFfmpeg() } = {}) {
+  return [nativeProvider(config, 'youtube', execute, ffmpeg)];
 }
 
 export function normalizeVideo(candidate, provider, id) {
