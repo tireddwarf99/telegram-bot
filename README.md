@@ -5,7 +5,7 @@ A Telegram bot built with **Node.js 24+** and zero runtime npm dependencies. It 
 | Platform | Supported links |
 | --- | --- |
 | TikTok | Full video/photo links, mobile `/v/` links, `/t/` short links, `vt.tiktok.com`, and `vm.tiktok.com` |
-| Instagram | `instagram.com/reel/…`, `/reels/…`, and `/share/reel/…` |
+| Instagram | `instagram.com/reel/…`, `/reels/…`, `/<user>/reel/…`, `/share/…`, and `/share/reel/…` |
 | YouTube | `youtube.com/shorts/…`, including the mobile domain |
 
 You can send links from different platforms in one message. The bot deletes the original message after it sends every item. If a download or upload fails, the original message stays in the chat.

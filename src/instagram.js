@@ -1,24 +1,45 @@
 import { browserHeaders, getResponse, readText } from './http.js';
 import { DownloadError, remoteError } from './media-errors.js';
 
-const instagramHosts = new Set(['instagram.com', 'www.instagram.com', 'm.instagram.com']);
+const instagramHosts = new Set(['instagram.com', 'www.instagram.com', 'm.instagram.com', 'instagr.am']);
 const looterHost = 'instagram-looter2.p.rapidapi.com';
 const looterHosts = new Set([looterHost]);
-const reelPath = /^\/(share\/)?reels?\/([A-Za-z0-9_-]+)\/?$/i;
+const directReelPath = /^\/(?:(?!share\/)[A-Za-z0-9._]+\/)?reels?\/([A-Za-z0-9_-]+)\/?$/i;
+const postPath = /^\/(?:(?!share\/)[A-Za-z0-9._]+\/)?p\/([A-Za-z0-9_-]+)\/?$/i;
+const shareReelPath = /^\/share\/(?:reels?\/([A-Za-z0-9_-]+)|(?!reels?\/?$|p\/?$)([A-Za-z0-9_-]+))\/?$/i;
 
 export function isInstagramReel(url) {
-  return instagramHosts.has(url.hostname) && reelPath.test(url.pathname);
+  return instagramHosts.has(url.hostname) && (directReelPath.test(url.pathname) || shareReelPath.test(url.pathname));
 }
 
 export function instagramId(url) {
   const parsed = URL.parse(url);
-  const match = parsed && isInstagramReel(parsed) ? parsed.pathname.match(reelPath) : null;
-  return match && !match[1] ? `instagram:${match[2]}` : null;
+  const match = parsed && instagramHosts.has(parsed.hostname) ? parsed.pathname.match(directReelPath) : null;
+  return match ? `instagram:${match[1]}` : null;
 }
 
 function canonicalReel(url) {
   const id = instagramId(url);
   return id ? `https://www.instagram.com/reel/${id.slice('instagram:'.length)}/` : null;
+}
+
+function canonicalPost(url) {
+  const direct = canonicalReel(url);
+  if (direct) return direct;
+  const parsed = URL.parse(url);
+  const match = parsed && instagramHosts.has(parsed.hostname) ? parsed.pathname.match(postPath) : null;
+  return match ? `https://www.instagram.com/p/${match[1]}/` : null;
+}
+
+function resolvedTarget(url) {
+  const direct = canonicalPost(url.href);
+  if (direct) return direct;
+  if (instagramHosts.has(url.hostname) && /^\/accounts\/login\/?$/i.test(url.pathname)) {
+    const next = url.searchParams.get('next');
+    const nextUrl = next ? URL.parse(next, 'https://www.instagram.com') : null;
+    if (nextUrl) return canonicalPost(nextUrl.href);
+  }
+  return null;
 }
 
 export async function resolveInstagram(url, signal, request = getResponse) {
@@ -30,19 +51,23 @@ export async function resolveInstagram(url, signal, request = getResponse) {
       signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     });
     response.destroy();
-    return canonicalReel(resolved.href) ?? url;
+    return resolvedTarget(resolved) ?? url;
   } catch {
     return url;
   }
 }
 
 export function kkInstagram(url) {
-  const id = instagramId(url);
-  if (!id) return [];
-  const shortcode = id.slice('instagram:'.length);
+  const parsed = URL.parse(url);
+  if (!parsed || !instagramHosts.has(parsed.hostname)) return [];
+  const reel = parsed.pathname.match(directReelPath);
+  const post = !reel ? parsed.pathname.match(postPath) : null;
+  const shortcode = reel?.[1] ?? post?.[1];
+  if (!shortcode) return [];
+  const segment = reel ? 'reel' : 'p';
   return [{
     id: shortcode,
-    url: `https://kkinstagram.com/reel/${shortcode}/`,
+    url: `https://kkinstagram.com/${segment}/${shortcode}/`,
     headers: { 'user-agent': 'TelegramBot (like TwitterBot)', referer: 'https://www.instagram.com/' },
   }];
 }

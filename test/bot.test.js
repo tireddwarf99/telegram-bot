@@ -12,7 +12,7 @@ import { createBot } from '../src/bot.js';
 import { loadConfig } from '../src/config.js';
 import { Database } from '../src/database.js';
 import { createDownloads, findLinks } from '../src/downloads.js';
-import { instagramLooter } from '../src/instagram.js';
+import { instagramLooter, kkInstagram, resolveInstagram } from '../src/instagram.js';
 import { createLogger } from '../src/log.js';
 import { DownloadError, mediaErrorText, mediaMessages, remoteError } from '../src/media-errors.js';
 import {
@@ -831,4 +831,43 @@ test('resolveTikTok resolves /t/ short links and polling preserves pending updat
     ].join(' '),
     entities: [{ type: 'text_link', url: 'https://m.tiktok.com/v/321.html' }, { type: 'text_link', url: short }],
   }), [post, 'https://vt.tiktok.com/Short/', 'https://www.tiktok.com/t/ZT8abc/', reel, 'https://m.tiktok.com/v/321.html', short]);
+});
+
+test('Instagram /share/ and username reel links are detected, resolved through login redirects, and mapped for kkinstagram', async () => {
+  const share = 'https://www.instagram.com/share/FYbTr8rpk';
+  const shareReel = 'https://www.instagram.com/share/reel/FYbTr8rpk/';
+  const userReel = 'https://www.instagram.com/some.user/reel/Test_456/';
+  const shortHostReel = 'https://instagr.am/reel/ShortHost_1/';
+  assert.deepEqual(findLinks({
+    text: [
+      share, shareReel, userReel, reel, shortHostReel,
+      'https://www.instagram.com/share/reel/',
+      'https://www.instagram.com/share/p/ABC123/',
+      'https://www.instagram.com/reels/audio/12345/',
+      'https://www.instagram.com/p/photo123/',
+    ].join(' '),
+  }), [share, shareReel, userReel, shortHostReel]);
+
+  const signal = new AbortController().signal;
+  assert.equal(await resolveInstagram(userReel, signal, () => {
+    assert.fail('Direct username reel link should not make a network request');
+  }), reel);
+
+  const mockRedirect = (target) => async (url) => {
+    assert.equal(url, share);
+    return { response: { destroy() {} }, url: new URL(target) };
+  };
+  assert.equal(await resolveInstagram(share, signal, mockRedirect(`${userReel}?igsh=abc`)), reel);
+  assert.equal(await resolveInstagram(share, signal,
+    mockRedirect('https://www.instagram.com/accounts/login/?next=%2Freel%2FTest_456%2F')), reel);
+  assert.equal(await resolveInstagram(share, signal,
+    mockRedirect('https://www.instagram.com/accounts/login/?next=https%3A%2F%2Fwww.instagram.com%2Fsome_user%2Fp%2FPost_789%2F')),
+    'https://www.instagram.com/p/Post_789/');
+  assert.equal(await resolveInstagram(share, signal,
+    mockRedirect('https://www.instagram.com/accounts/login/?next=https%3A%2F%2Fevil.example%2Freel%2FTest_456%2F')),
+    share);
+
+  assert.equal(kkInstagram(userReel)[0]?.url, 'https://kkinstagram.com/reel/Test_456/');
+  assert.equal(kkInstagram('https://www.instagram.com/p/Post_789/')[0]?.url, 'https://kkinstagram.com/p/Post_789/');
+  assert.deepEqual(kkInstagram(share), []);
 });
